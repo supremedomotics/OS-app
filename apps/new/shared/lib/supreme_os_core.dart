@@ -18,6 +18,7 @@ export 'src/identity/pairing.dart';
 export 'src/identity/paired_home.dart';
 export 'src/identity/paired_home_authorization.dart';
 export 'src/identity/http_pairing_transport.dart';
+export 'src/identity/authorization_refresh.dart';
 export 'src/connection/single_hub_discovery.dart';
 export 'src/semantic/home_state_repository.dart';
 export 'src/residence/state_expectation.dart';

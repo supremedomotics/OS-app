@@ -7,11 +7,13 @@
 
 ## Critical
 
-### Mobile authorization — F1 follow-ups (server-side signed refresh is done)
-- **Dart client for the signed refresh** (`PairingClient.refresh`: challenge → sign `mobileRefreshMessage` → refresh), populate
-  `MobileAuthorization.expiresAt`/schedule renewal before the 5-minute token expires. Today nothing in `apps/new` renews a token.
-- Stop logging `?access_token=` on `/v1/stream` (pino logs `req.url`); decide how a Mobile refreshes after its token expired
-  when remote (the broker forwards only with a valid token).
+### Mobile authorization — F1 / F1.1 (server and Dart client done, uncommitted F1.1)
+- **Completed:** gateway signed refresh (`e8c2b0e`); Dart client with persisted expiry, automatic renewal, bounded retry,
+  per-Home isolation, LAN + broker routes (F1.1, see `SESSION_HANDOFF.md`).
+- Merge with `origin/main`: reconcile `apps/new/mobile/lib/main.dart` (connection/network-change providers changed there).
+- Stop logging `?access_token=` on `/v1/stream` (pino logs `req.url`); a Hub reachable only via the broker cannot refresh after the
+  token expired (needs LAN) — decide whether the broker should accept an expired token for the refresh routes only.
+- A visible "sign in again" state in the UI for `RefreshStatus.denied` / `identityLost` (the refresher exposes `events`/`statusOf`; nothing renders it yet).
 - LAN transport is plaintext (HTTP/WS on :7272): per-Hub TLS with pinning delivered at pairing (separate task); then drop the
   global `usesCleartextTraffic`.
 

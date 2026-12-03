@@ -4,6 +4,47 @@
 > what changed *since the previous handoff*, not the whole project history (that's
 > `PROJECT_CONTEXT.md`). Keep it concise.
 
+## Session: F1.1 — Dart Mobile client for the signed authorization refresh (uncommitted, awaiting approval)
+
+The Mobile half of the protocol the gateway ships since `e8c2b0e`. **No gateway protocol change.** The app can now keep its
+5-minute token alive; before this nothing in `apps/new` ever renewed one.
+
+**Protocol (gateway is the authority):** challenge `POST /v1/pairing/refresh/challenge {mobileId}`; sign `mobileRefreshMessage` =
+`supremeos/mobile-authorization-refresh/v1 \n hubId \n projectId \n mobileId \n nonce` (UTF-8) with the registered Ed25519 key;
+`POST /v1/pairing/refresh {mobileId, nonce, signatureBase64}`. A drift test reads `services/gateway/src/mobile-pairing.ts` and
+`routes/pairing.ts` and fails if the purpose string, field order or routes change.
+
+**Where:** `apps/new/shared/lib/src/identity/authorization_refresh.dart` (new: `mobileRefreshMessage`, `HttpAuthorizationRefreshTransport`,
+`MobileAuthorizationRefresher`, `RefreshPolicy`, `RefreshFailureKind`); `pairing.dart` (`mobileTokenClaims`/`mobileTokenLifetime`,
+`AuthorizedMobileSession.isRevoked`); `http_pairing_transport.dart` (pairing now records `expiresAt`); `apps/new/mobile/lib/main.dart`
+(`authorizationRefresherProvider`, `authorizationRefreshHttpClientProvider`, triggers). The refresher renews the session the
+existing `PairedHomeAuthorizationStore` holds IN PLACE (`replaceAuthorization`, so every captured `bearerToken` closure sees it) and
+persists via the existing secure store `putSession` (which already stored `expiresAt`). No second store/auth system.
+
+**Token lifecycle:** expiry = our clock at receipt + (`exp - iat`) from the token payload (skew-proof; the Mobile cannot verify the
+signature, the payload is a scheduling hint and a cross-check that the token is for this Mobile/Hub/Home). Renew at 60% of life, per
+Home, single-flight. Failure kinds are told apart (offline, rateLimited+Retry-After, serverError, denied, hubMismatch, malformed,
+needsLan, unsupported, identityUnavailable); backoff 2,4,8,16,32 s, max 6 attempts per episode, then WAITING until a trigger
+(Hub reconnect, connectivity change, app resume — min 5 s apart). **Revoked is not distinguishable from a wrong key or a stale nonce
+by design (the gateway answers every refusal with the same 401):** one 401 is retried once on a fresh challenge; a second is FINAL —
+session marked revoked, cleared from the secure store, no more attempts, re-pair required. A challenge naming another Hub/Home is
+never signed; an answer for another Mobile/Hub/Home (field or token claim) is discarded. Results are applied only to the exact session
+object that started them (a Home removed / re-paired / revoked / refresher disposed mid-flight => discarded). Routes per Home: LAN
+(via `resolveHomeBaseUrl`, no bearer) then, only if THAT Home has Remote Access on, the broker route with THAT Home's bearer.
+
+**Tests (all run):** shared 487 pass (new: `authorization_refresh_test` 36, `http_authorization_refresh_transport_test` 18,
+`authorization_refresh_parity_test` 3, `live_hub_refresh_test` 11 + `live_hub_broker_refresh_test` 4 against the REAL gateway and REAL
+Tunnel Broker via new `services/gateway/tools/test-hub-broker.ts`); mobile 141 pass / 7 skipped (new: `authorization_refresher_wiring_test` 6);
+shared_ui 87; touchpanel 27. `flutter analyze`: shared/mobile only the 3 pre-existing infos in `hub_discovery_test.dart`; shared_ui/touchpanel clean.
+Mutation-checked: purpose typo, wrong mobileId, a planted token/nonce print each fail the suite.
+
+**Known limits:** plaintext LAN transport and no pinning (separate task); this branch's `main.dart` still dials `https`/`wss` (the
+defect fixed on `origin/main`), the refresher uses the same `resolveHomeBaseUrl` so it follows whatever main resolves; expect a
+`main.dart` merge in `connectionManagerProvider`/`networkChangeListenerProvider` regions when `origin/main` is merged; a Hub that is
+reachable only through the broker cannot refresh once the token has expired (the broker needs a live token) — the app waits for the LAN;
+nonce-flood DoS on a known `mobileId` can delay a renewal (rate limited); the stored sessions paired before this change have no
+`expiresAt` and are renewed once at start to learn it; not exercised on a device.
+
 ## Session: F1 — `POST /v1/pairing/refresh` now requires proof of possession of the Mobile's Ed25519 key
 
 Found by the pre-merge audit of `origin/main`. **Root cause:** `routes/pairing.ts` re-issued a token for any

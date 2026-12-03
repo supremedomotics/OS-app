@@ -141,6 +141,72 @@ RemoteHubConfig remoteHubConfigFor(
   );
 }
 
+/// § F1.1 — keeps every paired Home's Mobile authorization fresh. The Hub's token lives 5 minutes;
+/// this renews it by proving possession of this Mobile's own Ed25519 key over a server nonce
+/// (`MobileAuthorizationRefresher`, protocol in `authorization_refresh.dart`). It renews the session
+/// `pairedHomeAuthStoreProvider` already holds, IN PLACE — so the `bearerToken` closures already
+/// handed to the HTTP transport, the event stream and the runtime see the new token — and persists it
+/// through that same secure store. Nothing here is a second auth system.
+///
+/// One instance for the app, tracking EVERY paired Home (a background Home's stream needs a live
+/// token too), each by its own `hubId`. Routes per Home, best first: the LAN (resolved by the same
+/// `resolveHomeBaseUrl` everything else uses) and — only when THAT Home has Remote Access on — the
+/// Tunnel Broker route with that Home's own bearer.
+/// The HTTP client the refresh transports use. A provider so a test can answer without a network;
+/// the app uses the platform client, exactly like pairing does.
+final authorizationRefreshHttpClientProvider = Provider<http.Client>((ref) {
+  final client = http.Client();
+  ref.onDispose(client.close);
+  return client;
+});
+
+final Provider<MobileAuthorizationRefresher> authorizationRefresherProvider =
+    Provider<MobileAuthorizationRefresher>((ref) {
+  final discovery = ref.watch(platformDiscoveryProvider);
+  final homes = ref.watch(pairedHomeControllerProvider);
+  final authStore = ref.watch(pairedHomeAuthStoreProvider);
+  final brokerUrl = ref.watch(brokerUrlProvider);
+  final httpClient = ref.watch(authorizationRefreshHttpClientProvider);
+  final refresher = MobileAuthorizationRefresher(
+    identity: ref.watch(mobileIdentityProvider),
+    store: authStore,
+    transportsFor: (hubId) async {
+      final routes = <AuthorizationRefreshTransport>[];
+      final lan = await resolveHomeBaseUrl(discovery, hubId);
+      if (lan != null) {
+        routes.add(HttpAuthorizationRefreshTransport(
+            routeLabel: 'lan',
+            route: (path) => lan.resolve(path.substring(1)),
+            client: httpClient));
+      }
+      if (_remoteAccessEnabledFor(homes, hubId)) {
+        final cfg = remoteHubConfigFor(hubId, authStore, brokerUrl);
+        routes.add(HttpAuthorizationRefreshTransport(
+          routeLabel: 'broker',
+          route: (path) => cfg.routeUri(path.substring(1)),
+          headers: () => {'authorization': 'Bearer ${cfg.bearerToken()}'},
+          client: httpClient,
+        ));
+      }
+      return routes;
+    },
+    // A connection that gave up on a stale token (or is backing off from it) tries again at once.
+    onRenewed: (hubId) {
+      if (ref.read(activeHomeIdProvider) != hubId) return;
+      final manager = ref.read(connectionManagerProvider);
+      if (!manager.current.isConnected) manager.notifyNetworkChanged();
+    },
+  );
+  void syncTracked() => refresher.syncTracked(homes.homes.map((h) => h.hubId));
+  homes.addListener(syncTracked);
+  syncTracked();
+  ref.onDispose(() {
+    homes.removeListener(syncTracked);
+    unawaited(refresher.dispose());
+  });
+  return refresher;
+});
+
 /// §Phase12.2 §11/§12: the ConnectionManager for the ACTIVE Home only — scoped via
 /// `SingleHubDiscovery` (never the raw multi-Hub-wide discovery) and, for the remote path, a
 /// `RemoteHubConfig.bearerToken` sourced from THIS Home's own session in
@@ -193,6 +259,18 @@ final connectionManagerProvider = Provider<ConnectionManager>((ref) {
     remoteAccessEnabled: remoteAccessEnabled,
   );
   ref.onDispose(manager.dispose);
+  // § F1.1 — a Hub that has come back, or one that turned this Mobile's token away, is the moment
+  // to renew (a refresh needs no live token on the LAN). Bounded and single-flight in the refresher.
+  if (hubId != null) {
+    final connectionSub = manager.state.listen((s) {
+      if (s.isConnected ||
+          s.status == ConnectionStatus.authenticationFailed ||
+          s.status == ConnectionStatus.reconnecting) {
+        ref.read(authorizationRefresherProvider).notifyReachable(hubId);
+      }
+    });
+    ref.onDispose(connectionSub.cancel);
+  }
   // A simulated residence has no Hub to find: never start discovery/backoff against nothing.
   if (ref.watch(simulatedResidenceProvider) == null) manager.start();
   return manager;
@@ -379,6 +457,7 @@ final residenceViewProvider = StreamProvider<ResidenceView>((ref) async* {
 final networkChangeListenerProvider = Provider<void>((ref) {
   final sub = Connectivity().onConnectivityChanged.listen((_) {
     ref.read(connectionManagerProvider).notifyNetworkChanged();
+    ref.read(authorizationRefresherProvider).notifyReachable();
   });
   ref.onDispose(sub.cancel);
 });
@@ -674,6 +753,8 @@ class _RootShellState extends ConsumerState<RootShell>
     // actually be read to stay alive for the app's lifetime; `networkChangeListenerProvider`
     // itself does the real work (forwarding to `ConnectionManager.notifyNetworkChanged()`).
     ref.read(networkChangeListenerProvider);
+    // § F1.1 — start renewing every paired Home's authorization for the app's lifetime.
+    ref.read(authorizationRefresherProvider);
     // §Phase12.5 — same lifecycle reasoning: the Mobile Runtime must outlive any single
     // screen, so it is read here once, not lazily on first use from some deeper widget.
     final controller = ref.read(runtimeControllerProvider);
@@ -711,6 +792,10 @@ class _RootShellState extends ConsumerState<RootShell>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // § F1.1 — a phone that slept past its token's end renews on resume, before anything asks.
+    if (state == AppLifecycleState.resumed) {
+      ref.read(authorizationRefresherProvider).notifyReachable();
+    }
     final controller = ref.read(runtimeControllerProvider);
     final uiState = switch (state) {
       AppLifecycleState.resumed => UiState.uiActive,

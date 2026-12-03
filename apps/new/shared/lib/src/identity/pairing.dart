@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'mobile_identity.dart';
 
 /// Result of a pairing ceremony (§Phase11-7/8): the Hub has authorized THIS
@@ -29,6 +31,64 @@ class MobileAuthorization {
   bool isExpiredAt(DateTime now) =>
       expiresAt != null && !now.isBefore(expiresAt!);
 }
+
+/// What a Mobile authorization token claims, read from its payload: the Hub signs
+/// `{mobileId, hubId, projectId, iat, exp}` and sends `base64url(json).signature`
+/// (`packages/hub-identity` `issueMobileAuthorizationToken`). The Mobile holds no Hub key, so it
+/// CANNOT verify the signature — these claims are used only to cross-check what the Hub said in the
+/// response body (a token for another Home is refused) and to schedule renewal. The Hub alone
+/// decides whether a token is valid.
+class MobileTokenClaims {
+  final String mobileId;
+  final String hubId;
+  final String projectId;
+  final int iatMs;
+  final int expMs;
+  const MobileTokenClaims(
+      {required this.mobileId,
+      required this.hubId,
+      required this.projectId,
+      required this.iatMs,
+      required this.expMs});
+
+  /// `exp - iat`: both are the Hub's clock, so a phone with a wrong clock still gets the right
+  /// duration; callers anchor it to their OWN receipt time.
+  Duration get lifetime => Duration(milliseconds: expMs - iatMs);
+}
+
+/// Null when [token] has no readable, credible payload (not `payload.signature`, not JSON, a
+/// missing field, or a lifetime outside (0, 1 day] — not a credible Mobile token).
+MobileTokenClaims? mobileTokenClaims(String token) {
+  try {
+    final parts = token.split('.');
+    if (parts.length != 2 || parts[0].isEmpty || parts[1].isEmpty) return null;
+    final json =
+        jsonDecode(utf8.decode(base64Url.decode(base64Url.normalize(parts[0]))));
+    if (json is! Map) return null;
+    final mobileId = json['mobileId'];
+    final hubId = json['hubId'];
+    final projectId = json['projectId'];
+    final iat = json['iat'];
+    final exp = json['exp'];
+    if (mobileId is! String || hubId is! String || projectId is! String) {
+      return null;
+    }
+    if (iat is! num || exp is! num) return null;
+    final life = (exp - iat).round();
+    if (life <= 0 || life > const Duration(days: 1).inMilliseconds) return null;
+    return MobileTokenClaims(
+        mobileId: mobileId,
+        hubId: hubId,
+        projectId: projectId,
+        iatMs: iat.round(),
+        expMs: exp.round());
+  } catch (_) {
+    return null;
+  }
+}
+
+/// The Hub's stated lifetime of [token], or null when unreadable. See [MobileTokenClaims].
+Duration? mobileTokenLifetime(String token) => mobileTokenClaims(token)?.lifetime;
 
 /// Thrown when a Hub rejects a pairing attempt (wrong/expired pairing code,
 /// this Mobile identity was previously revoked, malformed request, etc).
@@ -184,12 +244,16 @@ class AuthorizedMobileSession {
     _revoked = true;
   }
 
+  /// Whether this session was told it is revoked (or a refresh was denied for good).
+  bool get isRevoked => _revoked;
+
   String bearerToken() {
     if (_revoked) {
       throw const PairingException('this Mobile identity has been revoked');
     }
     if (_authorization.isExpiredAt(DateTime.now())) {
-      throw const PairingException('authorization expired — re-pair required');
+      throw const PairingException(
+          'authorization expired — it is renewed when the Hub can be reached');
     }
     return _authorization.token;
   }

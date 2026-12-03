@@ -79,12 +79,17 @@ class HttpPairingTransport implements PairingTransport {
       throw PairingException(_errorMessage(res, 'signature was rejected'));
     }
     final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final token = body['token'] as String;
+    final lifetime = mobileTokenLifetime(token);
     return MobileAuthorization(
       mobileId: body['mobileId'] as String,
       hubId: body['hubId'] as String,
       projectId: body['projectId'] as String,
-      token: body['token'] as String,
+      token: token,
       issuedAt: DateTime.parse(body['issuedAt'] as String),
+      // Anchored to OUR clock at receipt, so a wrong phone clock cannot make a fresh token look
+      // expired (or a dead one look fresh).
+      expiresAt: lifetime == null ? null : DateTime.now().add(lifetime),
     );
   }
 
