@@ -1,9 +1,13 @@
 import { generateKeyPairSync, sign as nodeSign } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
+  MOBILE_REFRESH_PURPOSE,
   MobileAuthorizationRegistry,
+  MobileRefreshNonceStore,
   PairingChallengeStore,
   PairingCodeStore,
+  mobileRefreshMessage,
+  newMobileId,
   verifyMobileSignature,
 } from "./mobile-pairing.js";
 
@@ -166,5 +170,79 @@ describe("MobileAuthorizationRegistry — authoritative, project/Hub-scoped (§4
   it("revoke() on an unknown mobileId returns false, not a throw", () => {
     const registry = new MobileAuthorizationRegistry(new MemorySecretStore());
     expect(registry.revoke("nonexistent", new Date().toISOString())).toBe(false);
+  });
+});
+
+describe("MobileRefreshNonceStore — single-use, short-lived, bounded (§F1)", () => {
+  const who = { mobileId: "m1", hubId: "hub", projectId: "home" };
+
+  it("a nonce is accepted once; the second use fails even before expiry", () => {
+    const store = new MobileRefreshNonceStore();
+    const n = store.issue(who);
+    expect(store.consume(n)).toMatchObject(who);
+    expect(store.consume(n)).toBeUndefined();
+  });
+
+  it("an expired nonce is rejected, and is also removed", () => {
+    let now = 0;
+    const store = new MobileRefreshNonceStore(() => now, 1000);
+    const n = store.issue(who);
+    now = 1001;
+    expect(store.consume(n)).toBeUndefined();
+    now = 0;
+    expect(store.consume(n)).toBeUndefined();
+  });
+
+  it("a nonce is unpredictable: 256 bits, never repeated", () => {
+    const store = new MobileRefreshNonceStore();
+    const seen = new Set<string>();
+    for (let i = 0; i < 500; i++) seen.add(store.issue({ ...who, mobileId: `m${i}` }));
+    expect(seen.size).toBe(500);
+    for (const n of seen) expect(n).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  });
+
+  it("a decoy nonce looks the same but was never stored", () => {
+    const store = new MobileRefreshNonceStore();
+    const d = MobileRefreshNonceStore.decoy();
+    expect(d).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(store.consume(d)).toBeUndefined();
+  });
+
+  it("bounds memory: per-Mobile and total caps evict the oldest, never the newest", () => {
+    const store = new MobileRefreshNonceStore(Date.now, 60_000, 5, 2);
+    const a1 = store.issue(who);
+    const a2 = store.issue(who);
+    const a3 = store.issue(who); // per-Mobile cap 2 → a1 evicted
+    expect(store.consume(a1)).toBeUndefined();
+    expect(store.consume(a2)).toBeDefined();
+    expect(store.consume(a3)).toBeDefined();
+    const others = Array.from({ length: 6 }, (_, i) => store.issue({ ...who, mobileId: `o${i}` })); // total cap 5
+    expect(store.consume(others[0]!)).toBeUndefined();
+    expect(store.consume(others[5]!)).toBeDefined();
+  });
+});
+
+describe("mobileRefreshMessage — binds purpose, Hub, Home, Mobile and nonce (§F1)", () => {
+  const base = { hubId: "hub", projectId: "home", mobileId: "m1", nonce: "n" };
+  it("starts with the domain-separation purpose and changes with every field", () => {
+    const m = mobileRefreshMessage(base);
+    expect(m.toString("utf8").startsWith(`${MOBILE_REFRESH_PURPOSE}\n`)).toBe(true);
+    for (const k of Object.keys(base) as (keyof typeof base)[]) {
+      expect(mobileRefreshMessage({ ...base, [k]: "x" }).equals(m)).toBe(false);
+    }
+  });
+  it("a refresh signature is not valid as a pairing-challenge signature or vice versa", () => {
+    const k = realMobileKeypair();
+    const sig = k.sign(mobileRefreshMessage(base));
+    expect(verifyMobileSignature(mobileRefreshMessage(base), sig, k.publicKeyBase64)).toBe(true);
+    expect(verifyMobileSignature(Buffer.alloc(32, 7), sig, k.publicKeyBase64)).toBe(false);
+  });
+});
+
+describe("newMobileId — CSPRNG, not Math.random (§F1)", () => {
+  it("is 128 random bits, hex, and unique", () => {
+    const ids = new Set(Array.from({ length: 1000 }, () => newMobileId()));
+    expect(ids.size).toBe(1000);
+    for (const id of ids) expect(id).toMatch(/^mobile-[0-9a-f]{32}$/);
   });
 });

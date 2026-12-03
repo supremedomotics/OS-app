@@ -33,6 +33,7 @@ import { createSecretStore, type SecretStore } from "./secrets.js";
 import {
   MobileAuthorizationRegistry,
   PairingChallengeStore,
+  MobileRefreshNonceStore,
   PairingCodeStore,
 } from "./mobile-pairing.js";
 import {
@@ -362,6 +363,7 @@ export class AppContext {
   readonly mobileAuthorizations: MobileAuthorizationRegistry;
   readonly pairingCodes: PairingCodeStore;
   readonly pairingChallenges: PairingChallengeStore;
+  readonly mobileRefreshNonces: MobileRefreshNonceStore;
   /** True on production first boot until the Setup Wizard creates the administrator.
    * While true, only /healthz and /v1/setup are functional (no demo home is seeded). */
   setupRequired = false;
@@ -388,6 +390,7 @@ export class AppContext {
     this.mobileAuthorizations = deps.mobileAuthorizationStore ?? new MobileAuthorizationRegistry(secretStore);
     this.pairingCodes = new PairingCodeStore();
     this.pairingChallenges = new PairingChallengeStore();
+    this.mobileRefreshNonces = new MobileRefreshNonceStore();
     this.rateFetcher = deps.rateFetcher ?? null;
     this.occupancy = new OccupancyRunner({
       command: (deviceId, on) => this.sil.command(deviceId as DeviceId, { capability: "onoff", action: on ? "on" : "off" }),

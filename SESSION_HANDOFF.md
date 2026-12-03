@@ -4,6 +4,30 @@
 > what changed *since the previous handoff*, not the whole project history (that's
 > `PROJECT_CONTEXT.md`). Keep it concise.
 
+## Session: F1 — `POST /v1/pairing/refresh` now requires proof of possession of the Mobile's Ed25519 key
+
+Found by the pre-merge audit of `origin/main`. **Root cause:** `routes/pairing.ts` re-issued a token for any
+`mobileId` that `isAuthorized()` accepted — no bearer, no signature, no nonce; the gateway has no global auth hook
+(only request-id, helmet, CORS, rate limit). A `mobileId` is not secret (readable in every token) and new ones were
+`Date.now()` + `Math.random()`.
+
+**Protocol (two steps, same routes over LAN and broker):** `POST /v1/pairing/refresh/challenge {mobileId}` →
+`{nonce, hubId, projectId, expiresInMs: 60000}`; `POST /v1/pairing/refresh {mobileId, nonce, signatureBase64}` where the
+signature is Ed25519 over `mobileRefreshMessage` = `supremeos/mobile-authorization-refresh/v1 \n hubId \n projectId \n mobileId \n nonce`,
+checked against the key registered at pairing (never one from the request). Nonces: 256-bit CSPRNG, 60 s, single use
+(burned even on failure), bounded store (`MobileRefreshNonceStore`, on `AppContext.mobileRefreshNonces`). Unknown/revoked/
+other-Home Mobiles get a decoy nonce and every failure of `/refresh` is the same 401 (no oracle). Rate limited like auth
+routes. New Mobile ids are `mobile-<128-bit hex>` (`newMobileId()`); existing ids stay valid.
+
+**Files:** `services/gateway/src/{mobile-pairing.ts, routes/pairing.ts, context.ts}`; tests `pairing-refresh.e2e.test.ts` (new,
+20), `mobile-pairing.test.ts` (+8), `broker-tunnel.e2e.test.ts` (refresh now signed; added a positive refresh through the broker).
+
+**Not done / open:** no Dart client calls refresh (nothing in `apps/new` does; the server omits `expiresAt` so the app
+never self-expires or renews — a 5-minute token then 401s; needs a client `PairingClient.refresh` + `expiresAt`); the broker
+needs a still-valid token to forward, so an expired token cannot refresh remotely; `/v1/stream?access_token=` puts the token in
+the request URL that pino logs (not fixed); LAN transport is still plaintext (TLS/pinning is a separate task); a stolen private
+key can refresh until revoked. Verified: full gateway suite 106 files / 618 tests pass, hub-identity 18, tunnel-broker 24.
+
 ## Session: Phase 3.5 — state provenance (Option A) after the physical-driver gate found G1
 
 Full record: `docs/design/phase-3.5-physical-validation-gate.md`. **Physical-driver validation is NOT done** (no

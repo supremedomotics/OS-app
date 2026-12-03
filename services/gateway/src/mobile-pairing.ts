@@ -129,6 +129,83 @@ export class PairingChallengeStore {
   }
 }
 
+// ── Authorization refresh (proof of possession of the registered Ed25519 key) ──────────────
+
+/** Domain-separation string: a signature made for this purpose can never be mistaken for a
+ * pairing-challenge signature (which signs 32 raw random bytes) or for anything else. */
+export const MOBILE_REFRESH_PURPOSE = "supremeos/mobile-authorization-refresh/v1";
+
+/** The exact bytes a Mobile signs to refresh its authorization. Binds the purpose, the Hub, the
+ * Home (project), the Mobile and the server-issued nonce — none of the fields can contain a
+ * newline in a value this server accepts, so the framing is unambiguous. */
+export function mobileRefreshMessage(a: { hubId: string; projectId: string; mobileId: string; nonce: string }): Buffer {
+  return Buffer.from([MOBILE_REFRESH_PURPOSE, a.hubId, a.projectId, a.mobileId, a.nonce].join("\n"), "utf8");
+}
+
+/** A new Mobile id. 128 bits from the OS CSPRNG: an id is a public identifier (it appears in every
+ * token), but it must still be impossible to guess one. Existing ids of the older shape stay valid. */
+export function newMobileId(): string {
+  return `mobile-${randomBytes(16).toString("hex")}`;
+}
+
+interface RefreshNonceEntry {
+  mobileId: string;
+  hubId: string;
+  projectId: string;
+  expiresAt: number;
+}
+
+/** Server-issued, single-use, short-lived nonces for `POST /v1/pairing/refresh`. `consume()` removes
+ * the entry unconditionally, so a nonce can be tried exactly once whether or not the signature
+ * checks out — and, because Map access is synchronous, two concurrent requests with the same nonce
+ * cannot both pass. Bounded: a flood of challenge requests evicts the oldest entries, never grows
+ * without limit. */
+export class MobileRefreshNonceStore {
+  private readonly pending = new Map<string, RefreshNonceEntry>();
+  constructor(
+    private readonly now: () => number = Date.now,
+    private readonly ttlMs = 60_000,
+    private readonly maxTotal = 4096,
+    private readonly maxPerMobile = 8,
+  ) {}
+
+  /** A fresh unpredictable nonce, remembered for `mobileId` on this Hub/project. */
+  issue(opts: { mobileId: string; hubId: string; projectId: string }): string {
+    this.sweep();
+    let forMobile = [...this.pending].filter(([, e]) => e.mobileId === opts.mobileId);
+    while (forMobile.length >= this.maxPerMobile) {
+      this.pending.delete(forMobile[0]![0]);
+      forMobile = forMobile.slice(1);
+    }
+    while (this.pending.size >= this.maxTotal) {
+      const oldest = this.pending.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.pending.delete(oldest);
+    }
+    const nonce = randomBytes(32).toString("base64url");
+    this.pending.set(nonce, { ...opts, expiresAt: this.now() + this.ttlMs });
+    return nonce;
+  }
+
+  /** A nonce that was never stored. Handed out for an unknown or revoked Mobile so the challenge
+   * response cannot be used to tell which Mobile ids exist. */
+  static decoy(): string {
+    return randomBytes(32).toString("base64url");
+  }
+
+  consume(nonce: string): RefreshNonceEntry | undefined {
+    const e = this.pending.get(nonce);
+    this.pending.delete(nonce); // unconditional — single use even when the signature is wrong
+    if (!e || this.now() > e.expiresAt) return undefined;
+    return e;
+  }
+
+  private sweep(): void {
+    const t = this.now();
+    for (const [k, e] of this.pending) if (t > e.expiresAt) this.pending.delete(k);
+  }
+}
+
 // ── Hub-side authorization registry (persisted, authoritative) ─────────────────────────────
 
 export interface MobileAuthorizationRecord {

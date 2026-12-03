@@ -12,6 +12,7 @@ import WebSocket from "ws";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { loadConfig } from "./config.js";
 import { AppContext } from "./context.js";
+import { mobileRefreshMessage } from "./mobile-pairing.js";
 import { buildServer } from "./server.js";
 import { BrokerTunnelClient } from "./tunnel-client.js";
 
@@ -178,6 +179,30 @@ describe("§Phase12 end-to-end: Mobile identity -> pairing -> Hub authorization 
     return { publicKeyBase64, sign };
   }
 
+  /** The real refresh protocol (§F1), driven through the BROKER like a remote Mobile would: ask for a
+   * server nonce, sign the exact refresh message with the key registered at pairing, present it. */
+  async function refreshViaBroker(
+    mobile: { sign: (m: Buffer) => string },
+    mobileId: string,
+    bearer: string,
+  ): Promise<Response> {
+    const ch = await fetch(`${brokerBase}/v1/route/${hubId}/v1/pairing/refresh/challenge`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+      body: JSON.stringify({ mobileId }),
+    });
+    expect(ch.status).toBe(200);
+    const c = (await ch.json()) as { nonce: string; hubId: string; projectId: string };
+    const signatureBase64 = mobile.sign(
+      mobileRefreshMessage({ hubId: c.hubId, projectId: c.projectId, mobileId, nonce: c.nonce }),
+    );
+    return fetch(`${brokerBase}/v1/route/${hubId}/v1/pairing/refresh`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` },
+      body: JSON.stringify({ mobileId, nonce: c.nonce, signatureBase64 }),
+    });
+  }
+
   it("completes the full chain: real login for a pairing code -> real challenge -> real Ed25519 signature -> Hub authorization -> broker-verified remote command", async () => {
     const mobile = realMobileKeypair();
 
@@ -244,6 +269,14 @@ describe("§Phase12 end-to-end: Mobile identity -> pairing -> Hub authorization 
     });
     expect(forgedRes.status).toBe(403);
 
+    // 7b. A genuine remote refresh (§F1): the registered key signs a server nonce; a fresh token comes
+    // back and works through the broker.
+    const refreshed = await refreshViaBroker(mobile, authorization.mobileId, authorization.token);
+    expect(refreshed.status).toBe(200);
+    const renewed = (await refreshed.json()) as { token: string; mobileId: string };
+    expect(renewed.mobileId).toBe(authorization.mobileId);
+    expect((await fetch(`${brokerBase}/v1/route/${hubId}/healthz`, { headers: { authorization: `Bearer ${renewed.token}` } })).status).toBe(200);
+
     // 8. Revocation is authoritative: after the Hub revokes this Mobile, a REFRESH is
     // refused (the currently-issued token still works until it expires — the documented,
     // bounded revocation-latency tradeoff — but no new token is ever issued again).
@@ -258,11 +291,7 @@ describe("§Phase12 end-to-end: Mobile identity -> pairing -> Hub authorization 
     // expiry, not Hub-side revocation, which is exactly the documented bounded-latency
     // tradeoff). The Hub's own handler is what actually refuses it, because it checks its
     // authoritative registry, not just the token's cryptographic validity.
-    const refreshAfterRevoke = await fetch(`${brokerBase}/v1/route/${hubId}/v1/pairing/refresh`, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${authorization.token}` },
-      body: JSON.stringify({ mobileId: authorization.mobileId }),
-    });
+    const refreshAfterRevoke = await refreshViaBroker(mobile, authorization.mobileId, authorization.token);
     expect(refreshAfterRevoke.status).toBe(401);
   });
 
@@ -642,11 +671,7 @@ describe("§Phase12 end-to-end: Mobile identity -> pairing -> Hub authorization 
 
       // A REFRESH (new token issuance) for the revoked Mobile is also refused — belt-and-braces,
       // stops it from ever obtaining a fresh token too.
-      const refreshRes = await fetch(`${brokerBase}/v1/route/${hubId}/v1/pairing/refresh`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${authorization.token}` },
-        body: JSON.stringify({ mobileId: authorization.mobileId }),
-      });
+      const refreshRes = await refreshViaBroker(mobile, authorization.mobileId, authorization.token);
       expect(refreshRes.status).toBe(401);
     },
   );

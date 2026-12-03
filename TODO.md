@@ -7,6 +7,14 @@
 
 ## Critical
 
+### Mobile authorization — F1 follow-ups (server-side signed refresh is done)
+- **Dart client for the signed refresh** (`PairingClient.refresh`: challenge → sign `mobileRefreshMessage` → refresh), populate
+  `MobileAuthorization.expiresAt`/schedule renewal before the 5-minute token expires. Today nothing in `apps/new` renews a token.
+- Stop logging `?access_token=` on `/v1/stream` (pino logs `req.url`); decide how a Mobile refreshes after its token expired
+  when remote (the broker forwards only with a valid token).
+- LAN transport is plaintext (HTTP/WS on :7272): per-Hub TLS with pinning delivered at pairing (separate task); then drop the
+  global `usesCleartextTraffic`.
+
 ### Phase 3.5 physical-driver gate — OPEN (hardware) + driver audit
 - Run KNX switch, KNX shade and Sonos/HEOS/AVR lifecycles against REAL hardware (nothing physical verified).
 - Audit every legacy driver for provenance (commanded-as-state, hardcoded `moving:false`: Shelly, Lutron,

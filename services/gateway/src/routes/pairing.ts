@@ -5,6 +5,9 @@ import { authenticate } from "../auth.js";
 import { sendError } from "../http-errors.js";
 import {
   issueMobileAuthorizationToken,
+  MobileRefreshNonceStore,
+  mobileRefreshMessage,
+  newMobileId,
   verifyMobileSignature,
   type MobileAuthorizationRecord,
 } from "../mobile-pairing.js";
@@ -79,7 +82,7 @@ export function registerMobilePairingRoutes(app: FastifyInstance, ctx: AppContex
     const existing = ctx.mobileAuthorizations
       .list()
       .find((r) => r.publicKeyBase64 === pending.mobilePublicKeyBase64);
-    const mobileId = existing?.mobileId ?? `mobile-${now.getTime().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const mobileId = existing?.mobileId ?? newMobileId();
 
     const record: MobileAuthorizationRecord = {
       mobileId,
@@ -104,17 +107,51 @@ export function registerMobilePairingRoutes(app: FastifyInstance, ctx: AppContex
     });
   });
 
-  // Renewal: called by the Mobile (over LAN, or via the broker's `/v1/route/:hubId/*` forward
-  // — same route, reached either way) before its short-lived token expires. A revoked Mobile
-  // is refused here, which is what actually stops it once its last-issued token expires
-  // (§14/§17 — bounded revocation latency, documented, not silently open-ended).
-  app.post("/v1/pairing/refresh", async (req, reply) => {
-    const body = req.body as { mobileId?: string } | undefined;
-    if (!body?.mobileId) {
-      return sendError(reply, new SupremeError("validation_failed", "mobileId is required"));
+  // Renewal (§F1): the Mobile proves possession of the Ed25519 key it registered at pairing, over a
+  // server-issued single-use nonce. Called over the LAN or via the broker's `/v1/route/:hubId/*`
+  // forward — same routes either way. A revoked Mobile is refused here, which is what actually stops
+  // it once its last-issued token expires (§14/§17 — bounded revocation latency).
+  //
+  //   1. POST /v1/pairing/refresh/challenge {mobileId}            → {nonce, hubId, projectId, expiresInMs}
+  //   2. POST /v1/pairing/refresh {mobileId, nonce, signatureBase64}
+  //        signature = Ed25519(mobile key) over mobileRefreshMessage(purpose, hubId, projectId, mobileId, nonce)
+  //
+  // `mobileId` is NOT a secret (it is readable in every token), so it authenticates nothing by
+  // itself. Every failure on step 2 is the same 401 so the route is not an oracle for which Mobile
+  // ids exist, are revoked, or belong to another Home. Nothing here logs a token, nonce or signature.
+  const refreshLimit = { config: { rateLimit: { max: ctx.config.authRateMax, timeWindow: "1 minute" } } };
+  const refreshDenied = () => new SupremeError("unauthorized", "refresh not authorized");
+  const isId = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 200 && !/[\r\n]/.test(v);
+
+  app.post("/v1/pairing/refresh/challenge", refreshLimit, async (req, reply) => {
+    const body = req.body as { mobileId?: unknown } | undefined;
+    if (!isId(body?.mobileId)) return sendError(reply, new SupremeError("validation_failed", "mobileId is required"));
+    // A nonce is handed out either way; only an authorized Mobile's is remembered.
+    const nonce = ctx.mobileAuthorizations.isAuthorized(body.mobileId, hubId, projectId)
+      ? ctx.mobileRefreshNonces.issue({ mobileId: body.mobileId, hubId, projectId })
+      : MobileRefreshNonceStore.decoy();
+    reply.send({ nonce, hubId, projectId, expiresInMs: 60_000 });
+  });
+
+  app.post("/v1/pairing/refresh", refreshLimit, async (req, reply) => {
+    const body = req.body as { mobileId?: unknown; nonce?: unknown; signatureBase64?: unknown } | undefined;
+    if (!isId(body?.mobileId) || !isId(body?.nonce) || typeof body?.signatureBase64 !== "string" || !body.signatureBase64) {
+      return sendError(reply, refreshDenied());
     }
-    if (!ctx.mobileAuthorizations.isAuthorized(body.mobileId, hubId, projectId)) {
-      return sendError(reply, new SupremeError("unauthorized", "this Mobile is not authorized (revoked, unknown, or wrong Hub/project)"));
+    // Everything from here to the token is synchronous: two concurrent requests cannot both
+    // consume the same nonce, and revocation cannot slip in between the check and the issue.
+    const entry = ctx.mobileRefreshNonces.consume(body.nonce); // single use, whatever happens next
+    if (!entry || entry.mobileId !== body.mobileId || entry.hubId !== hubId || entry.projectId !== projectId) {
+      return sendError(reply, refreshDenied());
+    }
+    const record = ctx.mobileAuthorizations.find(body.mobileId);
+    if (!record || !ctx.mobileAuthorizations.isAuthorized(body.mobileId, hubId, projectId)) {
+      return sendError(reply, refreshDenied());
+    }
+    // The key is the one registered at pairing — never one supplied in this request.
+    const message = mobileRefreshMessage({ hubId, projectId, mobileId: body.mobileId, nonce: body.nonce });
+    if (!verifyMobileSignature(message, body.signatureBase64, record.publicKeyBase64)) {
+      return sendError(reply, refreshDenied());
     }
     const now = new Date();
     ctx.mobileAuthorizations.touchLastSeen(body.mobileId, now.toISOString());
