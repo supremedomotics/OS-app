@@ -339,17 +339,13 @@ create_directories() {
   # traversing in, regardless of the files' own mode. Group gets no write access to the
   # directory itself, so it still can't create/rename/delete secrets, only open ones root
   # already marked readable.
-  chmod 0750 "$SUPREME_SECRETS_DIR"
-  chown "root:${SUPREME_GROUP}" "$SUPREME_SECRETS_DIR"
-  # § Real production incident: the gateway process (User=supreme) also GENERATES a
-  # handful of secrets itself at first runtime (the hub identity keypair, an HA long-lived
-  # token) via FileSecretStore.set() — services/gateway/src/secrets.ts. That needs WRITE
-  # (create) on the directory itself, which the root:supreme/0750 policy above deliberately
-  # withholds from the whole group. A POSIX ACL grants exactly that to the supreme USER
-  # alone (never the wider group), so the base owner/mode stays root:supreme/0750 for
-  # security-audit.sh's existing checks — a `default` ACL isn't needed since nothing here
-  # creates subdirectories. `setfacl` is already a required apt dependency for this reason.
-  setfacl -m "u:${SUPREME_USER}:rwx" "$SUPREME_SECRETS_DIR"
+  # § Real production incident: the gateway process (User=supreme) GENERATES secrets itself at runtime (the hub identity,
+  # the mobile authorization registry …) via FileSecretStore.set() — services/gateway/src/secrets.ts — which needs WRITE
+  # (create/rename) on this directory, withheld from the group by root:supreme/0750. A POSIX ACL grants it to the supreme
+  # USER alone.
+  # (§ F2/F3 iteration 4) The directory and its ACL are now set by ONE function, in ONE atomic setfacl, never with a bare
+  # chmod: chmod rewrites the ACL mask, which is how the live Hub ended up with `user:supreme:rwx  #effective:r-x`.
+  apply_secrets_dir_policy "$SUPREME_SECRETS_DIR" || die "could not apply the secrets-directory ACL policy to ${SUPREME_SECRETS_DIR}"
 }
 
 validate_phase_persist_secrets() {
@@ -378,8 +374,12 @@ persist_secrets() {
     echo -n "$POSTGRES_PASSWORD" > "${SUPREME_SECRETS_DIR}/postgres-password"
   )
   ensure_driver_secret_encryption_key
-  chown "root:${SUPREME_GROUP}" "${SUPREME_SECRETS_DIR}"/*
-  chmod 0640 "${SUPREME_SECRETS_DIR}"/*
+  # (§ F2/F3) Per-file, regular files only: re-running install over an existing Hub must not loosen the
+  # gateway-written hub_identity (see harden_secrets_dir() in lib/common.sh).
+  harden_secrets_dir "${SUPREME_SECRETS_DIR}" || {
+    local _hrc=$?
+    [ "$_hrc" -eq 2 ] || return "$_hrc"   # 2 = only stray non-regular entries (already warned); 1 = a real failure
+  }
 }
 
 validate_phase_install_apt_dependencies() {

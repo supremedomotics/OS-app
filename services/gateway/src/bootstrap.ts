@@ -47,7 +47,7 @@ import { HttpProtocolScanner } from "@supreme/commissioning";
 import type { ProtocolKind } from "@supreme/domain-model";
 import { assertSecureConfig, type GatewayConfig } from "./config.js";
 import { AppContext, type AppDeps } from "./context.js";
-import { createSecretStore } from "./secrets.js";
+import { assertSecretPermissions, createSecretStore } from "./secrets.js";
 import { VoiceStatePublisher } from "./voice-publisher.js";
 
 const DRIVER_SECRET_ENCRYPTION_KEY = "driver_secret_encryption_key";
@@ -59,8 +59,9 @@ const DRIVER_SECRET_ENCRYPTION_KEY = "driver_secret_encryption_key";
  * restarts never lose it and never regenerate a different one that would strand already-
  * encrypted data.
  */
-function resolveDriverSecretEncryptionKey(config: GatewayConfig): string {
+export function resolveDriverSecretEncryptionKey(config: GatewayConfig): string {
   const secrets = createSecretStore(config.secretsDir || undefined);
+  assertSecretPermissions(secrets, DRIVER_SECRET_ENCRYPTION_KEY, "shared"); // root-minted; the gateway only reads it
   const stored = secrets.get(DRIVER_SECRET_ENCRYPTION_KEY);
   if (stored) return stored;
   const generated = generateEncryptionKey();

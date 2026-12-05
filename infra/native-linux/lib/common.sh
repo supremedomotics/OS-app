@@ -355,6 +355,189 @@ generate_secret() {
   head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
 }
 
+# § F2/F3 Phase 1 (iteration 3) — the ONE place secret-file ownership and modes are set. Used by
+# install.sh (persist_secrets), restore.sh and recover.sh, which previously each ran a blanket
+# `chmod 0640 "$SECRETS"/*` + `chown -R root:<group>`. That was wrong twice over:
+#   1. It loosened (and handed to root) the secrets the UNPRIVILEGED gateway writes itself — above
+#      all `hub_identity`, the Hub's Ed25519 root key — which the gateway store writes as 0600.
+#   2. A shell glob follows symlinks, and the gateway user holds an ACL write grant on this
+#      directory: it could plant `ln -s /some/file <secrets>/x` and root's next recover/restore
+#      would chmod that arbitrary file. Only REGULAR files are touched here (find -type f does not
+#      match a symlink); anything else is reported and left alone for a human.
+# Policy: gateway-written private secrets -> SUPREME_USER:SUPREME_GROUP 0600. Everything else
+# (token-secret, postgres-password, driver_secret_encryption_key, anything unknown) -> root:GROUP
+# 0640, exactly as before: those are minted by root and only READ by the gateway through the group.
+# ── Secrets-directory ACL policy (§ F2/F3 iteration 4) ───────────────────────────────────────────────────────────────
+# ROOT CAUSE of the live-Hub regression (`user:supreme:rwx  #effective:r-x`, `mask::r-x`): on a directory that carries
+# an ACL, chmod rewrites the ACL MASK, not the group bits. So every `chmod 0750 "$SECRETS"` — in
+# ensure_driver_secret_encryption_key (run by EVERY update via load_secrets), in persist_secrets, and in
+# harden_secrets_dir — silently turned the gateway's `rwx` named-user entry into an effective `r-x`. Only install/
+# restore/recover re-ran `setfacl`; update.sh never did. The audit grepped for the `user:supreme:rwx` ENTRY line and so
+# passed the broken state (and would have FAILED a healthy one, whose group class displays as 0770).
+#
+# The intended state is expressed ONCE, as a complete ACL, and applied with ONE `setfacl --set` (a single syscall: there is
+# no instant at which the gateway's write access is absent, unlike a chmod-then-setfacl pair). chmod is never used on this
+# directory. The policy has two shapes:
+#   gateway-write=yes (today's layout — the gateway creates/replaces its own secrets here):
+#       owner root:<group>;  user::rwx  user:<gateway>:rwx  group::r-x  mask::rwx  other::---   and NO default ACL
+#   gateway-write=no  (the isolated layout's shared, root-managed directory): no named entries at all.
+SECRETS_DIR_POLICY_REPAIRED=0
+
+# Prints the EFFECTIVE permission (rwx / r-x / --- ) of the named-user entry, or "none" if there is no such entry.
+secrets_dir_effective_perm() {
+  getfacl -p "$1" 2>/dev/null | awk -F'\t' -v u="$2" '
+    { split($1, a, ":"); if (a[1] == "user" && a[2] == u) { eff = a[3]; if ($2 ~ /^#effective:/) { eff = substr($2, 12) } print eff; found = 1; exit } }
+    END { if (!found) print "none" }'
+}
+
+_secrets_acl_snapshot() { getfacl -p "$1" 2>/dev/null | grep -v '^#' | grep -v '^$'; }
+
+# apply_secrets_dir_policy <dir> [yes|no]  — idempotent; LOUD when it changes anything that had drifted.
+apply_secrets_dir_policy() {
+  local dir="${1:-$SUPREME_SECRETS_DIR}" gw="${2:-${SUPREME_SECRETS_GATEWAY_WRITE:-yes}}" spec before after beff aeff
+  SECRETS_DIR_POLICY_REPAIRED=0
+  if ! command_exists setfacl || ! command_exists getfacl; then
+    log_error "setfacl/getfacl (apt package 'acl') are required to apply the secrets-directory policy to ${dir}"; return 1
+  fi
+  mkdir -p "$dir" || return 1
+  before="$(_secrets_acl_snapshot "$dir")"; beff="$(secrets_dir_effective_perm "$dir" "$SUPREME_USER")"
+  chown "root:${SUPREME_GROUP}" "$dir" || { log_error "could not chown ${dir} to root:${SUPREME_GROUP}"; return 1; }
+  # Default ACLs are inherited by every file created inside: drop them FIRST (this only narrows; the access ACL is untouched).
+  setfacl -k "$dir" || { log_error "could not remove the default ACL on ${dir}"; return 1; }
+  if [ "$gw" = "yes" ]; then spec="u::rwx,u:${SUPREME_USER}:rwx,g::r-x,m::rwx,o::---"; else spec="u::rwx,g::r-x,o::---"; fi
+  setfacl --set "$spec" "$dir" || { log_error "could not set the ACL on ${dir} (does user '${SUPREME_USER}' exist?)"; return 1; }
+  after="$(_secrets_acl_snapshot "$dir")"; aeff="$(secrets_dir_effective_perm "$dir" "$SUPREME_USER")"
+  if [ "$gw" = "yes" ] && [ "$aeff" != "rwx" ]; then log_error "ACL applied but the effective permission for ${SUPREME_USER} on ${dir} is '${aeff}', not rwx"; return 1; fi
+  if [ "$gw" != "yes" ] && [ "$aeff" != "none" ]; then log_error "ACL applied but ${SUPREME_USER} still has an entry on ${dir} (${aeff})"; return 1; fi
+  if [ "$before" != "$after" ]; then
+    SECRETS_DIR_POLICY_REPAIRED=1
+    if [ "$beff" = "none" ] && [ "$gw" = "yes" ]; then
+      log_info "Applied the secrets-directory ACL policy on ${dir} (gateway-write=${gw})."
+    else
+      log_warn "Secrets-directory ACL on ${dir} had DRIFTED and was repaired: effective permission for ${SUPREME_USER} was '${beff}', now '${aeff}' (gateway-write=${gw}). A bare chmod resets the ACL mask — this is what an update used to do."
+    fi
+  fi
+  return 0
+}
+
+# audit_secrets_dir_policy <dir> [yes|no] — reports through rc_pass/rc_fail; never changes anything.
+audit_secrets_dir_policy() {
+  local dir="${1:-$SUPREME_SECRETS_DIR}" gw="${2:-yes}" owner entry eff f name mode probe extra
+  [ -d "$dir" ] || { rc_not_applicable "${dir} does not exist"; return 0; }
+  if ! command_exists getfacl; then rc_not_evaluated "ACL audit of ${dir} — getfacl (package 'acl') not installed"; return 0; fi
+  owner="$(stat -c '%U:%G' "$dir" 2>/dev/null || echo unknown)"
+  [ "$owner" = "root:${SUPREME_GROUP}" ] && rc_pass "${dir} owned by ${owner}" || rc_fail "${dir} owned by ${owner}, expected root:${SUPREME_GROUP}"
+  # Exact entry set — anything else (another user/group, a default ACL, loose other bits) widens access.
+  while IFS= read -r entry; do
+    case "$entry" in
+      "user::rwx"|"group::r-x"|"other::---") ;;
+      "mask::rwx") [ "$gw" = "yes" ] || rc_fail "${dir}: unexpected ACL entry '${entry}' for gateway-write=no" ;;
+      "user:${SUPREME_USER}:rwx") [ "$gw" = "yes" ] || rc_fail "${dir}: the gateway user has an ACL entry but this directory must be read-only to it (isolation breach)" ;;
+      "") ;;
+      default:*) rc_fail "${dir}: DEFAULT ACL entry '${entry}' — every new secret created here would inherit it" ;;
+      *) rc_fail "${dir}: unexpected ACL entry '${entry}'" ;;
+    esac
+  done < <(getfacl -p "$dir" 2>/dev/null | grep -v '^#' | awk -F'\t' '{print $1}')
+  eff="$(secrets_dir_effective_perm "$dir" "$SUPREME_USER")"
+  if [ "$gw" = "yes" ]; then
+    if [ "$eff" = "rwx" ]; then rc_pass "${dir}: effective permission for ${SUPREME_USER} is rwx"
+    else rc_fail "${dir}: effective permission for ${SUPREME_USER} is '${eff}', not rwx — the named entry may say rwx but the ACL mask limits it (a bare chmod resets the mask); the gateway cannot create or replace secrets"; fi
+  else
+    [ "$eff" = "none" ] && rc_pass "${dir}: no named entry for ${SUPREME_USER} (read-only to the gateway)" || rc_fail "${dir}: ${SUPREME_USER} has an entry (${eff}) on a directory it must not write"
+  fi
+  # The kernel's own answer (access(2) applies the mask) — independent of how we parsed the ACL.
+  if [ "$(id -u)" -eq 0 ] && command_exists runuser && id "$SUPREME_USER" >/dev/null 2>&1; then
+    if runuser -u "$SUPREME_USER" -- test -w "$dir" 2>/dev/null; then probe=yes; else probe=no; fi
+    if [ "$gw" = "yes" ]; then [ "$probe" = yes ] && rc_pass "the kernel grants ${SUPREME_USER} write access to ${dir}" || rc_fail "the kernel DENIES ${SUPREME_USER} write access to ${dir} (effective ACL mask)"
+    else [ "$probe" = no ] && rc_pass "the kernel denies ${SUPREME_USER} write access to ${dir}" || rc_fail "the kernel GRANTS ${SUPREME_USER} write access to ${dir}, which must be root-managed"; fi
+  else
+    rc_not_evaluated "kernel write probe for ${SUPREME_USER} on ${dir} — needs root, runuser and the account"
+  fi
+  for f in "$dir"/* "$dir"/.[!.]*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    name="$(basename "$f")"
+    if [ -L "$f" ] || [ ! -f "$f" ]; then rc_fail "${name} is not a regular file"; continue; fi
+    extra="$(getfacl -p "$f" 2>/dev/null | grep -E '^(user:[^:]+:|group:[^:]+:|mask::|default:)' | head -1)"
+    [ -n "$extra" ] && rc_fail "${name} carries an extended ACL ('${extra%%$'\t'*}') — the modes below do not mean what they say"
+    mode="$(stat -c '%a' "$f" 2>/dev/null)"
+    if [ "$mode" = "640" ] || [ "$mode" = "600" ]; then rc_pass "${name} is 0${mode}"; else rc_fail "${name} is 0${mode}, expected 0640 or 0600"; fi
+  done
+  return 0
+}
+
+# Race safety (§ F2/F3 iteration 3.1): the gateway account can create/replace entries in this directory
+# (ACL u:supreme:rwx), so a path-based `chmod "$f"` after `find` could be redirected by swapping the entry
+# for a symlink. Each file is therefore secured through ONE open descriptor: open it read-write (so a FIFO
+# swapped in cannot block root, which O_RDONLY would), verify the descriptor is a regular file that is the
+# very inode now named $f (a symlink or replacement fails that check), then chown/chmod through
+# /proc/<pid>/fd/<n> — which names the inode we hold, not whatever the path points at a moment later.
+# No usable /proc => fail closed; there is deliberately no path-based fallback. Making the directory
+# root-only-writable would close it completely but stops the gateway creating its own secrets: that is a
+# deployment ownership/ACL decision, not made here.
+SUPREME_GATEWAY_PRIVATE_SECRETS="${SUPREME_GATEWAY_PRIVATE_SECRETS:-hub_identity hub_credential mobile_authorizations hub_identity_anchor}"
+# Test seam for the check-then-act window. It runs ONLY a shell FUNCTION that already exists in this shell — never an executable
+# file, a path or a command line — because this code runs as root and an environment variable must not be able to name code to run.
+_harden_test_hook() {
+  local hook="${_SUPREME_HARDEN_TEST_HOOK:-}"
+  [ -n "$hook" ] && [ "$(type -t -- "$hook" 2>/dev/null)" = "function" ] && "$hook" "$@"
+  return 0
+}
+
+# Secure ONE file: _harden_one_file <path> <owner:group> <mode>. Returns 0, or 1 (and warns) on any failure,
+# including "the entry changed while being secured".
+_harden_one_file() {
+  local f="$1" owner="$2" mode="$3" fd proc="${_SUPREME_HARDEN_PROC_ROOT:-/proc}" fdpath fd_id path_id rc=0
+  _harden_test_hook before-open "$f"
+  # The brace group scopes the stderr redirect to this one open: on a bare `exec`, `2>/dev/null` would persist
+  # for the rest of the shell and silently swallow every later warning.
+  { exec {fd}<>"$f"; } 2>/dev/null || { log_warn "cannot open ${f} to secure it"; return 1; }
+  # BASHPID, not $$: inside a subshell the descriptor belongs to THAT process.
+  fdpath="${proc}/${BASHPID:-$$}/fd/${fd}"
+  if [ ! -e "$fdpath" ]; then
+    log_warn "${proc} is not usable — refusing to secure ${f} by path (a swapped entry could redirect root)"
+    exec {fd}>&-; return 1
+  fi
+  _harden_test_hook after-open "$f"
+  fd_id="$(stat -L -c '%F %d:%i' "$fdpath" 2>/dev/null)"
+  path_id="$(stat -c '%F %d:%i' -- "$f" 2>/dev/null)"   # no -L: a symlink reports itself
+  case "$fd_id" in "regular file "*|"regular empty file "*) ;; *) log_warn "${f} is not a regular file — left untouched"; exec {fd}>&-; return 1 ;; esac
+  if [ "$fd_id" != "$path_id" ]; then
+    log_warn "${f} changed while it was being secured (replaced or symlinked) — left untouched; investigate"
+    exec {fd}>&-; return 1
+  fi
+  _harden_test_hook after-verify "$f"
+  # An extended ACL (e.g. inherited from a default ACL) would make the mode bits below mean something else: strip it first.
+  if command_exists setfacl; then setfacl -b "$fdpath" 2>/dev/null || { log_warn "could not strip the ACL of ${f}"; rc=1; }; fi
+  chown "$owner" "$fdpath" && chmod "$mode" "$fdpath" || { log_warn "could not secure ${f}"; rc=1; }
+  exec {fd}>&-
+  return "$rc"
+}
+
+harden_secrets_dir() {
+  local dir="${1:-$SUPREME_SECRETS_DIR}" f name rc=0
+  [ -d "$dir" ] || return 0
+  # (§ F2/F3 iteration 4) NEVER chmod this directory: on an ACL'd directory chmod rewrites the mask and silently removes
+  # the gateway's write access. The whole policy is applied in one atomic setfacl instead.
+  apply_secrets_dir_policy "$dir" "${SUPREME_SECRETS_GATEWAY_WRITE:-yes}" || rc=1
+  while IFS= read -r -d '' f; do
+    name="$(basename "$f")"
+    # An abandoned/in-flight temp of a secret (`<name>.tmp-…`, see services/gateway/src/secrets.ts) holds a
+    # copy of that secret's bytes: it gets the policy of the secret it belongs to.
+    name="${name%%.tmp-*}"
+    case " ${SUPREME_GATEWAY_PRIVATE_SECRETS} " in
+      *" ${name} "*) _harden_one_file "$f" "${SUPREME_USER}:${SUPREME_GROUP}" 0600 || rc=1 ;;
+      *)             _harden_one_file "$f" "root:${SUPREME_GROUP}" 0640 || rc=1 ;;
+    esac
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 -type f -print0)
+  while IFS= read -r -d '' f; do
+    log_warn "${f} is not a regular file (symlink/directory/special) — left untouched; inspect it by hand"
+    [ "$rc" -eq 0 ] && rc=2
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 ! -type f -print0)
+  # 0 = all secured; 1 = a chmod/chown FAILED or an entry changed mid-operation (serious); 2 = only stray
+  # non-regular entries were found and skipped (worth a warning, never worth aborting an install over).
+  return "$rc"
+}
+
 # § live-confirmed fix — the driver-secret encryption key (AES-256-GCM, used to encrypt
 # every installed driver's config secrets at rest — see @supreme/crypto's
 # generateEncryptionKey/encryptSecret) used to be lazily generated by the UNPRIVILEGED
@@ -386,9 +569,10 @@ generate_secret() {
 # 32 raw bytes, decoded via `Buffer.from(key, "base64")`.
 ensure_driver_secret_encryption_key() {
   local key_file="${SUPREME_SECRETS_DIR}/driver_secret_encryption_key"
-  mkdir -p "$SUPREME_SECRETS_DIR"
-  chmod 0750 "$SUPREME_SECRETS_DIR"
-  chown "root:${SUPREME_GROUP}" "$SUPREME_SECRETS_DIR"
+  # (§ F2/F3 iteration 4) Was `chmod 0750` + `chown` here — and this runs on EVERY update (load_secrets), so every update reset
+  # the ACL mask and revoked the gateway's write access. Now the full policy is (re)applied atomically, and any drift it
+  # repairs is logged.
+  apply_secrets_dir_policy "$SUPREME_SECRETS_DIR" || return 1
   [ -s "$key_file" ] && return
   log_info "Minting the driver-secret encryption key (first run only — never regenerated afterward)"
   (

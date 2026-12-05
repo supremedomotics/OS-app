@@ -50,15 +50,17 @@ detect_and_repair() {
     chown -R "${SUPREME_USER}:${SUPREME_GROUP}" "$SUPREME_DATA_DIR" 2>/dev/null && note_fixed "Ownership of ${SUPREME_DATA_DIR}"
   fi
   if [ -d "$SUPREME_SECRETS_DIR" ]; then
-    chmod 0750 "$SUPREME_SECRETS_DIR" 2>/dev/null
-    chmod 0640 "${SUPREME_SECRETS_DIR}"/* 2>/dev/null
-    chown -R "root:${SUPREME_GROUP}" "$SUPREME_SECRETS_DIR" 2>/dev/null && note_fixed "Permissions on ${SUPREME_SECRETS_DIR}"
-    # § Real production incident: the gateway process also generates a few secrets itself
-    # at runtime (hub identity keypair, HA token) and needs WRITE (create) on the
-    # directory for that — install.sh's create_directories() grants the supreme USER
-    # (never the whole group) that via ACL; repair it here too, since it's exactly the
-    # kind of drift this script exists to catch and fix.
-    setfacl -m "u:${SUPREME_USER}:rwx" "$SUPREME_SECRETS_DIR" 2>/dev/null && note_fixed "ACL write grant on ${SUPREME_SECRETS_DIR} for ${SUPREME_USER}"
+    # (§ F2/F3) Per-file policy, regular files only — see harden_secrets_dir() in lib/common.sh.
+    if harden_secrets_dir "$SUPREME_SECRETS_DIR"; then
+      note_fixed "Permissions on ${SUPREME_SECRETS_DIR}"
+    else
+      note_issue "Some entries in ${SUPREME_SECRETS_DIR} could not be secured (see warnings above)."
+    fi
+    # (§ F2/F3 iteration 4) harden_secrets_dir applied the directory + ACL policy in one atomic setfacl (no chmod, so the mask
+    # cannot be reset). Report it when it had to repair drift — recovery must be loud about what it found.
+    if [ "${SECRETS_DIR_POLICY_REPAIRED:-0}" = "1" ]; then
+      note_fixed "ACL policy on ${SUPREME_SECRETS_DIR} (effective permission for ${SUPREME_USER} repaired; see the warning above)"
+    fi
   fi
 
   log_step "Checking the active release"

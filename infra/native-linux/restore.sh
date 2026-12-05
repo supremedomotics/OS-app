@@ -85,13 +85,12 @@ main() {
     # persist_secrets() already documents this exact trap and uses 0750 instead. A restore
     # (this script) was independently hardcoding 0700, so every restore/rollback silently
     # reintroduced the same lockout install.sh had already fixed once.
-    chmod 0750 "${config_building}/secrets" 2>/dev/null || true
-    chmod 0640 "${config_building}/secrets"/* 2>/dev/null || true
-    # § Real production incident: the gateway process also generates a few secrets itself
-    # at runtime (hub identity keypair, HA token) — install.sh's create_directories()
-    # grants the supreme USER (not the whole group) write access via ACL for exactly this;
-    # a restore must reapply it too, or every restore/rollback regresses to EACCES on boot.
-    setfacl -m "u:${SUPREME_USER}:rwx" "${config_building}/secrets" 2>/dev/null || true
+    # (§ F2/F3) Per-file policy, regular files only: the gateway-written private secrets (hub_identity …)
+    # come back 0600 and owned by the gateway user — NOT the blanket root:group 0640 this used to apply.
+    harden_secrets_dir "${config_building}/secrets" || log_warn "some restored secrets could not be secured — review the warnings above before starting the gateway."
+    # (§ F2/F3 iteration 4) harden_secrets_dir above applied the directory + ACL policy atomically (the gateway's write access
+    # included — a restored directory has no ACL, tar does not carry one). No separate setfacl: a second, order-dependent call is
+    # exactly how the mask used to be left wrong.
     mv "$SUPREME_CONFIG_DIR" "$config_previous"
     mv "$config_building" "$SUPREME_CONFIG_DIR"
     rm -rf "$config_previous"

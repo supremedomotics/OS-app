@@ -57,6 +57,7 @@ describe("Gateway security hardening", () => {
         nodeEnv: "production",
         tokenSecret: "x".repeat(40),
         corsOrigins: ["https://app.supremedomotics.in"],
+        secretsDir: "/data/secrets", // production always persists the Hub identity (§ F2/F3 Phase 1)
       }),
     ).not.toThrow();
   });

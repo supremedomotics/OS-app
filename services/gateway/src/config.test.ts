@@ -24,6 +24,23 @@ describe("config secrets + fail-closed", () => {
   it("refuses to boot in production with the insecure default", () => {
     expect(() => assertSecureConfig(loadConfig({ NODE_ENV: "production" }))).toThrow(/refusing to boot/);
   });
+
+  // (§ F2/F3 Phase 1) Without a persistent secrets directory the secrets store is in-memory, so the
+  // Hub would mint a NEW identity on every boot and strand every paired phone. Production must refuse.
+  const prodOk = {
+    NODE_ENV: "production",
+    SUPREME_TOKEN_SECRET: "x".repeat(40),
+    SUPREME_CORS_ORIGINS: "https://hub.example",
+  };
+  it("refuses to boot in production without a persistent secrets directory", () => {
+    expect(() => assertSecureConfig(loadConfig(prodOk))).toThrow(/SUPREME_SECRETS_DIR must be set in production/);
+  });
+  it("boots in production when a secrets directory is configured", () => {
+    expect(() => assertSecureConfig(loadConfig({ ...prodOk, SUPREME_SECRETS_DIR: "/data/secrets" }))).not.toThrow();
+  });
+  it("does not require a secrets directory outside production (dev/tests use the in-memory store)", () => {
+    expect(() => assertSecureConfig(loadConfig({}))).not.toThrow();
+  });
 });
 
 describe("§ Native Backend Implementation — SUPREME_BACKEND resolution", () => {
@@ -54,6 +71,7 @@ describe("§ Native Backend Implementation — SUPREME_BACKEND resolution", () =
       NODE_ENV: "production",
       SUPREME_TOKEN_SECRET: "x".repeat(40),
       SUPREME_CORS_ORIGINS: "https://example.test",
+      SUPREME_SECRETS_DIR: "/data/secrets", // every real deployment sets this (compose + native-linux)
     });
     expect(config.backend).toBe("native");
     expect(() => assertSecureConfig(config)).not.toThrow();

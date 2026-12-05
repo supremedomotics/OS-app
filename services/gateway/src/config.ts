@@ -352,6 +352,10 @@ export function assertSecureConfig(config: GatewayConfig): void {
   // silently "succeeds" against in-memory state that was never real. Use the default
   // ("native") instead.
   if (config.backend === "mock") problems.push('SUPREME_BACKEND=mock is not permitted in production — use "native" (the default)');
+  // § F2/F3 Phase 1 — without a persistent secrets directory the store is in-memory: the Hub
+  // identity (the root of trust every paired phone and the cloud registry are bound to) would be
+  // regenerated on every boot.
+  if (!config.secretsDir) problems.push("SUPREME_SECRETS_DIR must be set in production (the Hub identity must persist across restarts)");
   if (problems.length > 0) {
     throw new Error(`refusing to boot (production hardening): ${problems.join("; ")}`);
   }

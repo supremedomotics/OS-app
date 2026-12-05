@@ -51,38 +51,13 @@ for path in "$SUPREME_APP_DIR" "$SUPREME_DATA_DIR"; do
     rc_not_evaluated "${path} does not exist"
   fi
 done
-if [ -d "$SUPREME_SECRETS_DIR" ]; then
-  owner="$(stat -c '%U:%G' "$SUPREME_SECRETS_DIR" 2>/dev/null || echo unknown)"
-  [ "$owner" = "root:${SUPREME_GROUP}" ] && rc_pass "${SUPREME_SECRETS_DIR} owned by ${owner}" || rc_fail "${SUPREME_SECRETS_DIR} owned by ${owner}, expected root:${SUPREME_GROUP}"
-  # § Real production incident: the gateway process generates a few secrets itself at
-  # runtime (hub identity keypair, HA token) — FileSecretStore.set() in
-  # services/gateway/src/secrets.ts — which needs WRITE (create) on this directory. The
-  # base owner/mode above deliberately withholds that from the whole group, so a POSIX ACL
-  # grants it to the supreme USER alone instead (install.sh's create_directories()). If
-  # this ACL is missing, the gateway fails to boot with EACCES the first time it needs to
-  # generate any such secret — confirmed live in production.
-  if getfacl -p "$SUPREME_SECRETS_DIR" 2>/dev/null | grep -q "^user:${SUPREME_USER}:rwx"; then
-    rc_pass "${SUPREME_SECRETS_DIR} grants ${SUPREME_USER} write via ACL"
-  else
-    rc_fail "${SUPREME_SECRETS_DIR} has no rwx ACL for ${SUPREME_USER} — gateway will fail to boot with EACCES the first time it needs to write a runtime-generated secret (hub identity, HA token). Fix: setfacl -m u:${SUPREME_USER}:rwx ${SUPREME_SECRETS_DIR}"
-  fi
-fi
+# (§ F2/F3 iteration 4) Effective-permission audit: the ACL ENTRY line (user:supreme:rwx) says nothing about whether the
+# gateway can actually write — the live Hub had that line and `#effective:r-x`. See audit_secrets_dir_policy in lib/common.sh.
+audit_secrets_dir_policy "$SUPREME_SECRETS_DIR" "${SUPREME_SECRETS_GATEWAY_WRITE:-yes}"
 
 echo ""
 echo "--- Directory / secrets permissions ---"
-if [ -d "$SUPREME_SECRETS_DIR" ]; then
-  mode="$(stat -c '%a' "$SUPREME_SECRETS_DIR" 2>/dev/null)"
-  [ "$mode" = "750" ] && rc_pass "${SUPREME_SECRETS_DIR} is 0750" || rc_fail "${SUPREME_SECRETS_DIR} is 0${mode}, expected 0750"
-  for f in "${SUPREME_SECRETS_DIR}"/*; do
-    [ -e "$f" ] || continue
-    mode="$(stat -c '%a' "$f" 2>/dev/null)"
-    if [ "$mode" = "640" ] || [ "$mode" = "600" ]; then
-      rc_pass "$(basename "$f") is 0${mode}"
-    else
-      rc_fail "$(basename "$f") is 0${mode}, expected 0640 or 0600"
-    fi
-  done
-fi
+# (per-file modes and extended ACLs are covered by audit_secrets_dir_policy above)
 if [ -r "${SUPREME_CONFIG_DIR}/gateway.env" ]; then
   mode="$(stat -c '%a' "${SUPREME_CONFIG_DIR}/gateway.env" 2>/dev/null)"
   [ "$mode" = "640" ] && rc_pass "gateway.env is 0640" || rc_warn "gateway.env is 0${mode}, expected 0640"

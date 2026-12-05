@@ -6,7 +6,7 @@ import { initTracing } from "./tracing.js";
 import { RelayTunnelClient } from "./relay-tunnel.js";
 import { OtaChecker } from "./ota.js";
 import { MtlsTunnelClient, type TunnelRequest, type TunnelResponse } from "@supreme/tunnel-broker";
-import { HubAgent, loadOrCreateHubIdentity } from "./hub-agent.js";
+import { HubAgent } from "./hub-agent.js";
 import { BrokerTunnelClient } from "./tunnel-client.js";
 import { createSecretStore } from "./secrets.js";
 import { startMdnsResponder } from "./mdns-responder.js";
@@ -139,9 +139,10 @@ async function main(): Promise<void> {
     // registry enrollment (invariant I1: local-first, zero internet dependency) and
     // independent of Setup Wizard commissioning (a fresh client needs to FIND the hub
     // before a home even exists, so `projectId` is simply omitted until one does).
-    const identity = loadOrCreateHubIdentity(createSecretStore(config.secretsDir || undefined));
+    // The ONE identity the context already loaded (and signs tokens with): advertising a second,
+    // separately loaded copy could name a different Hub than the one that issues authorizations.
     mdnsResponder = startMdnsResponder({
-      hubId: identity.hubUuid,
+      hubId: ctx.hubIdentity.hubUuid,
       projectId: ctx.setupRequired ? undefined : ctx.homeId,
       protocolVersion: config.hubVersion,
       port: config.directPort,

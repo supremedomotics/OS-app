@@ -1,5 +1,5 @@
 import { createPublicKey, randomBytes, verify as nodeVerify } from "node:crypto";
-import type { SecretStore } from "./secrets.js";
+import { SecretDurabilityError, assertSecretPermissions, type SecretStore } from "./secrets.js";
 
 export {
   issueMobileAuthorizationToken,
@@ -228,55 +228,162 @@ const REGISTRY_SECRET_NAME = "mobile_authorizations";
  * convention `hub-agent.ts` already uses for `hub_identity`/`hub_credential`) — deliberately
  * NOT a new database layer; this is a small, home-scoped list, not a table needing SQL.
  */
-export class MobileAuthorizationRegistry {
-  constructor(private readonly store: SecretStore) {}
+/** Persist last-seen at most this often (trailing edge). A crash loses at most this much last-seen history — never an authorization. */
+export const LAST_SEEN_FLUSH_MS = 60_000;
 
-  private load(): MobileAuthorizationRecord[] {
-    const raw = this.store.get(REGISTRY_SECRET_NAME);
-    if (!raw) return [];
-    try {
-      return JSON.parse(raw) as MobileAuthorizationRecord[];
-    } catch {
-      return [];
+/** The registry file exists but cannot be trusted. Every Mobile is denied and nothing is overwritten until an installer restores it. */
+export class MobileRegistryCorruptError extends Error {
+  readonly code = "mobile_registry_corrupt";
+  constructor(reason: string) {
+    super(
+      `The Mobile authorization registry (secret "${REGISTRY_SECRET_NAME}") is present but unusable (${reason}). All Mobile access is denied and the file was NOT ` +
+        `modified or treated as empty. Restore it from a backup (restore.sh), or — only if every phone is meant to be re-paired — move the file aside and restart.`,
+    );
+    this.name = "MobileRegistryCorruptError";
+  }
+}
+
+/** Why `value` cannot be the registry, or null. Reports shapes only — never contents. */
+function registryFault(value: unknown): string | null {
+  if (!Array.isArray(value)) return "not a list";
+  const seen = new Set<string>();
+  for (const r of value) {
+    if (typeof r !== "object" || r === null) return "an entry is not an object";
+    const x = r as Record<string, unknown>;
+    for (const k of ["mobileId", "publicKeyBase64", "hubId", "projectId", "label", "pairedAt"]) {
+      if (typeof x[k] !== "string") return `an entry has a missing or non-text '${k}'`;
     }
+    if (typeof x.revoked !== "boolean") return "an entry has a non-boolean 'revoked'";
+    if (x.lastSeenAt !== null && typeof x.lastSeenAt !== "string") return "an entry has an invalid 'lastSeenAt'";
+    if (x.revokedAt !== null && typeof x.revokedAt !== "string") return "an entry has an invalid 'revokedAt'";
+    if (seen.has(x.mobileId as string)) return "duplicate mobileId";
+    seen.add(x.mobileId as string);
+  }
+  return null;
+}
+
+export class MobileAuthorizationRegistry {
+  private cache: MobileAuthorizationRecord[] = [];
+  private corrupt: MobileRegistryCorruptError | null = null;
+  private dirty = false;
+  private lastFlushAt: number;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
+
+  constructor(private readonly store: SecretStore, private readonly flushMs: number = LAST_SEEN_FLUSH_MS) {
+    assertSecretPermissions(store, REGISTRY_SECRET_NAME, "private");
+    // The registry is rewritten at runtime (revocations, pairings, last-seen): refuse to START on a directory it could not persist
+    // to, with a diagnosis, instead of failing every authenticated request later.
+    store.assertWritable?.();
+    this.lastFlushAt = Date.now();
+    // ABSENT (null) is a genuine first boot. Anything else that does not parse to a well-formed registry — including an EMPTY
+    // file, which the old code read as "no authorizations" — is corruption: deny everything, overwrite nothing.
+    const raw = store.get(REGISTRY_SECRET_NAME);
+    if (raw === null) return;
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch { this.markCorrupt("not valid JSON — possibly truncated by a power loss"); return; }
+    const fault = registryFault(parsed);
+    if (fault) { this.markCorrupt(fault); return; }
+    this.cache = parsed as MobileAuthorizationRecord[];
   }
 
-  private save(records: MobileAuthorizationRecord[]): void {
-    this.store.set(REGISTRY_SECRET_NAME, JSON.stringify(records));
+  private markCorrupt(reason: string): void {
+    this.corrupt = new MobileRegistryCorruptError(reason);
+    console.error(`[mobile-registry] ${this.corrupt.message}`);
+  }
+
+  status(): "ok" | "corrupt" {
+    return this.corrupt ? "corrupt" : "ok";
+  }
+
+  private assertUsable(): void {
+    if (this.corrupt) throw this.corrupt;
+  }
+
+  /** Write `records` durably. The cache only changes once the file has (or, for committed:true, demonstrably has) the new value. */
+  private persist(records: MobileAuthorizationRecord[]): void {
+    try {
+      this.store.set(REGISTRY_SECRET_NAME, JSON.stringify(records));
+    } catch (err) {
+      // committed:true — the rename happened, the file HAS the new content but durability is unconfirmed: the cache must match the file,
+      // and the caller still hears about it.
+      if (err instanceof SecretDurabilityError && err.committed) this.afterPersist(records);
+      throw err;
+    }
+    this.afterPersist(records);
+  }
+
+  private afterPersist(records: MobileAuthorizationRecord[]): void {
+    this.cache = records;
+    this.dirty = false;
+    this.lastFlushAt = Date.now();
+    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
   }
 
   list(): MobileAuthorizationRecord[] {
-    return this.load();
+    this.assertUsable();
+    return this.cache.map((r) => ({ ...r }));
   }
 
   find(mobileId: string): MobileAuthorizationRecord | undefined {
-    return this.load().find((r) => r.mobileId === mobileId);
+    if (this.corrupt) return undefined; // deny
+    const r = this.cache.find((x) => x.mobileId === mobileId);
+    return r ? { ...r } : undefined;
   }
 
   upsert(record: MobileAuthorizationRecord): void {
-    const records = this.load().filter((r) => r.mobileId !== record.mobileId);
-    records.push(record);
-    this.save(records);
+    this.assertUsable();
+    this.persist([...this.cache.filter((r) => r.mobileId !== record.mobileId), { ...record }]);
   }
 
   /** Authoritative revocation (§9): the Hub is the one system of record — a Mobile deleting
-   * its own local token is never sufficient, and this is what makes that true. */
+   * its own local token is never sufficient, and this is what makes that true. Persisted IMMEDIATELY and durably. */
   revoke(mobileId: string, nowIso: string): boolean {
-    const records = this.load();
-    const record = records.find((r) => r.mobileId === mobileId);
-    if (!record) return false;
-    record.revoked = true;
-    record.revokedAt = nowIso;
-    this.save(records);
+    this.assertUsable();
+    if (!this.cache.some((r) => r.mobileId === mobileId)) return false;
+    this.persist(this.cache.map((r) => (r.mobileId === mobileId ? { ...r, revoked: true, revokedAt: nowIso } : r)));
     return true;
   }
 
+  /**
+   * Last-seen is informational. It is visible to readers immediately (memory) and persisted at most once per interval
+   * (trailing edge), so an authenticated request never costs a whole-registry rewrite + fsync. A crash loses at most one
+   * interval of last-seen history; pairings and revocations are never delayed (see {@link persist}).
+   */
   touchLastSeen(mobileId: string, nowIso: string): void {
-    const records = this.load();
-    const record = records.find((r) => r.mobileId === mobileId);
-    if (!record) return;
-    record.lastSeenAt = nowIso;
-    this.save(records);
+    if (this.corrupt) return;
+    const r = this.cache.find((x) => x.mobileId === mobileId);
+    if (!r) return;
+    r.lastSeenAt = nowIso;
+    this.dirty = true;
+    this.scheduleFlush();
+  }
+
+  private scheduleFlush(): void {
+    if (this.timer || this.disposed) return;
+    const wait = Math.max(0, this.lastFlushAt + this.flushMs - Date.now());
+    this.timer = setTimeout(() => { this.timer = null; this.flush(); }, wait);
+    this.timer.unref?.();
+  }
+
+  /** Persist pending last-seen now. A failure is reported and retried next interval; it never reaches a request. */
+  flush(): boolean {
+    if (this.corrupt || !this.dirty) return true;
+    try {
+      this.persist(this.cache.map((r) => ({ ...r })));
+      return true;
+    } catch (err) {
+      console.error(`[mobile-registry] could not persist last-seen (${(err as NodeJS.ErrnoException).code ?? (err as Error).name}); will retry`);
+      if (!this.disposed) { this.lastFlushAt = Date.now(); this.scheduleFlush(); }
+      return false;
+    }
+  }
+
+  /** Graceful shutdown: flush what is pending and stop the timer. */
+  dispose(): void {
+    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+    this.flush();
+    this.disposed = true;
   }
 
   /** §10 project/Hub isolation: authorization is a (mobileId, hubId, projectId) tuple, never

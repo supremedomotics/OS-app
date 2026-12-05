@@ -1158,6 +1158,7 @@ export class AppContext {
   }
 
   async shutdown(): Promise<void> {
+    this.mobileAuthorizations.dispose(); // flush pending last-seen before the process goes away
     this.occupancy.stop();
     this.voicePublisher?.stop();
     await this.homekit?.stop();

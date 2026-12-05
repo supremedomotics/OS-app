@@ -66,7 +66,9 @@ Contents:
 EOF
 
   log_step "Archiving to ${archive}"
-  tar -czf "$archive" -C "$work" .
+  # (§ F2/F3) Private from creation: the archive holds the Hub identity key, and tar would otherwise create it
+  # under root's default umask (0644) for the whole duration of the write, until the chmod below.
+  ( umask 077; tar -czf "$archive" -C "$work" . )
   rm -rf "$work"
   chmod 0600 "$archive"
   chown root:root "$archive"

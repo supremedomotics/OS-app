@@ -78,24 +78,30 @@ export function registerMobilePairingRoutes(app: FastifyInstance, ctx: AppContex
       return sendError(reply, new SupremeError("unauthorized", "signature does not match challenge"));
     }
 
+    // The registry can refuse (corrupt file, unwritable store): answer with the generic mapped error, never a raw 500 that carries internals.
+    let mobileId: string;
     const now = new Date();
-    const existing = ctx.mobileAuthorizations
-      .list()
-      .find((r) => r.publicKeyBase64 === pending.mobilePublicKeyBase64);
-    const mobileId = existing?.mobileId ?? newMobileId();
+    try {
+      const existing = ctx.mobileAuthorizations
+        .list()
+        .find((r) => r.publicKeyBase64 === pending.mobilePublicKeyBase64);
+      mobileId = existing?.mobileId ?? newMobileId();
 
-    const record: MobileAuthorizationRecord = {
-      mobileId,
-      publicKeyBase64: pending.mobilePublicKeyBase64,
-      hubId: pending.hubId,
-      projectId: pending.projectId,
-      label: existing?.label ?? "Mobile device",
-      pairedAt: existing?.pairedAt ?? now.toISOString(),
-      lastSeenAt: now.toISOString(),
-      revoked: false,
-      revokedAt: null,
-    };
-    ctx.mobileAuthorizations.upsert(record);
+      const record: MobileAuthorizationRecord = {
+        mobileId,
+        publicKeyBase64: pending.mobilePublicKeyBase64,
+        hubId: pending.hubId,
+        projectId: pending.projectId,
+        label: existing?.label ?? "Mobile device",
+        pairedAt: existing?.pairedAt ?? now.toISOString(),
+        lastSeenAt: now.toISOString(),
+        revoked: false,
+        revokedAt: null,
+      };
+      ctx.mobileAuthorizations.upsert(record);
+    } catch (err) {
+      return sendError(reply, err);
+    }
 
     const token = issueMobileAuthorizationToken(ctx.hubIdentity, { mobileId, hubId: pending.hubId, projectId: pending.projectId });
     reply.send({
