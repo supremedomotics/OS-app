@@ -8,6 +8,12 @@
 /// disagree about what a device is. A device none of those describe is "Other" and offers no
 /// controls — it is listed, with what the Hub reports (reachability), and nothing more.
 ///
+/// The one identity-based exception: a camera. The Hub models a camera as a device with
+/// `supremeType: "camera"` and, by contract, ZERO capabilities (`Device.capabilities`, domain-model
+/// `entities.ts`), so no capability can identify it; its declared type is the Hub's own explicit
+/// statement of what it is. It is listed under Cameras (never Other), with reachability only — its
+/// view lives in the Cameras layer, never among ordinary device controls.
+///
 /// "Needs attention" is reachability only: it is the one health fact the contract carries. No
 /// battery, firmware or fault list exists to show (see the contract gate), so none is drawn.
 library;
@@ -18,7 +24,7 @@ import 'residence_description.dart';
 import 'residence_state.dart';
 import 'room_controls.dart';
 
-enum DeviceFunction { lighting, shades, climate, media, other }
+enum DeviceFunction { lighting, shades, climate, media, cameras, other }
 
 extension DeviceFunctionWords on DeviceFunction {
   /// Plural, for a heading: "Lighting", "Shades", "Climate", "Media", "Other".
@@ -27,6 +33,7 @@ extension DeviceFunctionWords on DeviceFunction {
         DeviceFunction.shades => 'Shades',
         DeviceFunction.climate => 'Climate',
         DeviceFunction.media => 'Media',
+        DeviceFunction.cameras => 'Cameras',
         DeviceFunction.other => 'Other',
       };
 
@@ -36,12 +43,15 @@ extension DeviceFunctionWords on DeviceFunction {
         DeviceFunction.shades => 'aperture',
         DeviceFunction.climate => 'atmosphere',
         DeviceFunction.media => 'resonance',
+        DeviceFunction.cameras => 'photo_camera',
         DeviceFunction.other => 'object',
       };
 }
 
 /// What a device is, from what it declares. The same test Control applies to the same device.
 DeviceFunction functionOf(DeviceRecord d) {
+  // Exact match on the Hub's own enum value (`SupremeDeviceType.camera`) — no name heuristics.
+  if (d.supremeType == 'camera') return DeviceFunction.cameras;
   if (RoomLights.of([d], const []) != null) return DeviceFunction.lighting;
   if (RoomShades.of([d], const []) != null) return DeviceFunction.shades;
   if (RoomClimate.allOf([d], const []).isNotEmpty) return DeviceFunction.climate;
@@ -79,6 +89,7 @@ String deviceStateSentence(DeviceRecord d, [Iterable<CommandRecord> inFlight = c
         return t == null ? 'Playing' : m.artist == null ? 'Playing · $t' : 'Playing · $t · ${m.artist}';
       }
       return 'Quiet';
+    case DeviceFunction.cameras:
     case DeviceFunction.other:
       return 'Responding';
   }
@@ -107,6 +118,7 @@ bool deviceInUse(DeviceRecord d) {
       return RoomClimate.allOf([d], const []).first.on;
     case DeviceFunction.media:
       return RoomMusic.allOf([d], const []).first.playing;
+    case DeviceFunction.cameras: // a camera is never "in use": nothing it reports says so
     case DeviceFunction.other:
       return false;
   }

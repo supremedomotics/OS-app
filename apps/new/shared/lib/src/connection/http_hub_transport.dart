@@ -68,7 +68,7 @@ class HttpHubTransport implements HubTransport {
     if (!_authenticated) throw StateError('not authenticated');
     final res = await _client.get(_routeUri(path), headers: _authHeaders);
     if (res.statusCode >= 400) {
-      throw StateError('read failed: ${res.statusCode} ${res.body}');
+      throw HubReadException(res.statusCode, res.body);
     }
     return res.body.isEmpty
         ? const {}
@@ -86,7 +86,7 @@ class HttpHubTransport implements HubTransport {
       return HubBytes(notModified: true, etag: ifNoneMatch);
     }
     if (res.statusCode >= 400) {
-      throw StateError('read failed: ${res.statusCode}');
+      throw HubReadException(res.statusCode);
     }
     return HubBytes(
         bytes: res.bodyBytes,

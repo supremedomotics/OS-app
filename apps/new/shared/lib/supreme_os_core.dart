@@ -58,3 +58,7 @@ export 'src/sip/sip_call.dart';
 export 'src/sip/sip_engine.dart';
 export 'src/sip/mock_sip_engine.dart';
 export 'src/sip/sip_service.dart';
+export 'src/cameras/camera.dart';
+export 'src/cameras/cameras_repository.dart';
+export 'src/cameras/cameras_controller.dart';
+export 'src/cameras/camera_groups.dart';

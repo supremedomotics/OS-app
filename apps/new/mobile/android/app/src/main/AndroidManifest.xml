@@ -11,6 +11,10 @@
              never crashes.
          No BOOT_COMPLETED permission is requested — boot-time restore is explicitly not
          implemented this phase (see MainActivity.kt's FUTURE EXTENSION POINTS). -->
+    <!-- Required in EVERY build type to reach the Hub at all (LAN HTTPS + /v1/stream). Flutter's
+         template declares it only in the debug/profile manifests, so without this line a RELEASE
+         build cannot open a single connection. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />

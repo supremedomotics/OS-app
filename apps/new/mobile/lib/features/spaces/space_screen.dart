@@ -4,6 +4,8 @@ import 'package:supreme_os_ui/supreme_os_ui.dart';
 
 import '../../main.dart';
 import '../_shared/residence_presentation.dart';
+import '../_shared/layer_parts.dart' show ChevronMark;
+import '../cameras/cameras_layer.dart';
 import '../control/control_blocks.dart';
 import '../devices/devices_layer.dart';
 import '../experiences/activate.dart';
@@ -54,6 +56,10 @@ class _SpaceScreenState extends ConsumerState<SpaceScreen> {
     final active = cond.experience;
     final immediate = profile.mode == SurfaceMode.compact ||
         profile.role == SurfaceRole.roomPanel;
+    final cams = ref.watch(cameraListProvider).valueOrNull ?? const CameraListState.loading();
+    final camEntry = cameraEntryVisible(cams, spaceId: space.id)
+        ? cameraEntrySummary(cams, spaceId: space.id)
+        : null;
     final look = lookFor(lightOf(snap.devicesIn(space.id)));
     final m = PageGeometry.of(profile);
     // The photograph runs under the header; the words start below it.
@@ -162,6 +168,33 @@ class _SpaceScreenState extends ConsumerState<SpaceScreen> {
                                     constraints: const BoxConstraints(minHeight: 44),
                                     child: Align(alignment: Alignment.centerLeft, child: said)));
                       }(),
+                    ),
+                  if (!watch && camEntry != null)
+                    SupremeTappable(
+                      key: const ValueKey('space-cameras'),
+                      onTap: () => openCameras(context, spaceId: space.id),
+                      semanticLabel: 'Cameras in ${space.name}. ${camEntry.line}',
+                      radius: 4,
+                      child: ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 44),
+                          child: Align(
+                              alignment: Alignment.centerLeft,
+                              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                                const SupremeGlyph('photo_camera',
+                                    size: 18, color: SupremeColorScheme.brassPale),
+                                const SizedBox(width: 10),
+                                Text(camEntry.line,
+                                    key: const ValueKey('space-cameras-line'),
+                                    style: text.body.copyWith(
+                                        fontSize: 14,
+                                        color: camEntry.attention
+                                            ? SupremeColorScheme.brassPale
+                                            : SupremeColorScheme.text2)),
+                                // The same drawn chevron every other row uses: this is a door, not a caption.
+                                const SizedBox(width: 10),
+                                const SizedBox(
+                                    width: 8, height: 13, child: CustomPaint(painter: ChevronMark())),
+                              ]))),
                     ),
                   if (xs.isNotEmpty)
                     SupremeAct('Change',

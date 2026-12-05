@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:supreme_os_ui/supreme_os_ui.dart';
 
 import '../../main.dart';
+import '../cameras/cameras_layer.dart';
 import '../devices/devices_layer.dart';
 import 'control_blocks.dart';
 
@@ -49,6 +50,13 @@ class _ControlLayerBodyState extends ConsumerState<ControlLayerBody> {
     final inv = snap == null || !snap.loaded
         ? null
         : inventoryOf(snap, inFlight: view!.inFlight, spaceId: widget.spaceId);
+    // The Cameras entry is always reachable for the whole residence and says what the list is doing
+    // (checking / count / none / unavailable / access to renew); in a room it appears when it has
+    // something to say about that room.
+    final cams = ref.watch(cameraListProvider).valueOrNull ?? const CameraListState.loading();
+    final cameraEntry = cameraEntryVisible(cams, spaceId: widget.spaceId)
+        ? cameraEntrySummary(cams, spaceId: widget.spaceId)
+        : null;
 
     return Padding(
       key: const ValueKey('control-layer'),
@@ -105,12 +113,15 @@ class _ControlLayerBodyState extends ConsumerState<ControlLayerBody> {
                     style: text.body.copyWith(color: SupremeColorScheme.text2))
                 : open != null
                     ? _System(system: open, devices: devices, view: view, snap: snap)
-                    : systems.isEmpty && (inv == null || inv.total == 0)
+                    : systems.isEmpty && (inv == null || inv.total == 0) && cameraEntry == null
                         ? Text('Nothing to adjust here.',
                             style: text.body.copyWith(color: SupremeColorScheme.text2))
                         : _Root(
                             systems: systems,
                             inventory: inv,
+                            cameraEntry: cameraEntry,
+                            onOpenCameras: () =>
+                                openCameras(context, spaceId: widget.spaceId, stacked: true),
                             onOpen: (s) => setState(() => _system = s.id),
                             onOpenDevices: () =>
                                 openDevices(context, spaceId: widget.spaceId, stacked: true)),
@@ -126,11 +137,15 @@ class _Root extends StatelessWidget {
   final DeviceInventory? inventory;
   final ValueChanged<ControlSystem> onOpen;
   final VoidCallback onOpenDevices;
+  final CameraEntrySummary? cameraEntry;
+  final VoidCallback onOpenCameras;
   const _Root(
       {required this.systems,
       required this.inventory,
       required this.onOpen,
-      required this.onOpenDevices});
+      required this.onOpenDevices,
+      required this.cameraEntry,
+      required this.onOpenCameras});
 
   @override
   Widget build(BuildContext context) {
@@ -178,13 +193,47 @@ class _Root extends StatelessWidget {
             ),
           ),
       ],
-      if (inventory != null && inventory!.total > 0) ...[
+      if ((inventory != null && inventory!.total > 0) || cameraEntry != null)
         Padding(
           padding: const EdgeInsets.only(top: 18, bottom: 4),
           child: Text('PHYSICAL OBJECTS',
               style: text.body.copyWith(
                   fontSize: 11, letterSpacing: 2.2, color: const Color(0x66F7F4EE))),
         ),
+      if (cameraEntry != null)
+        SupremeTappable(
+          key: const ValueKey('control-cameras'),
+          onTap: onOpenCameras,
+          semanticLabel: 'Cameras. ${cameraEntry!.line}',
+          radius: 4,
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 68),
+            decoration: const BoxDecoration(
+                border: Border(bottom: BorderSide(color: SupremeColorScheme.rule))),
+            child: Row(children: [
+              const SupremeGlyph('photo_camera', size: 26, color: SupremeColorScheme.brassPale),
+              const SizedBox(width: 18),
+              Expanded(
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text('Cameras', style: text.body.copyWith(fontSize: 17)),
+                      const SizedBox(height: 2),
+                      Text(cameraEntry!.line,
+                          key: const ValueKey('control-cameras-line'),
+                          style: text.body.copyWith(
+                              fontSize: 14,
+                              color: cameraEntry!.attention
+                                  ? SupremeColorScheme.brassPale
+                                  : SupremeColorScheme.text2)),
+                    ]),
+              ),
+              const SizedBox(width: 10, height: 16, child: CustomPaint(painter: _Chevron())),
+            ]),
+          ),
+        ),
+      if (inventory != null && inventory!.total > 0) ...[
         SupremeTappable(
           key: const ValueKey('control-devices'),
           onTap: onOpenDevices,

@@ -163,3 +163,14 @@ class AuthenticationException implements Exception {
   @override
   String toString() => 'AuthenticationException: $message';
 }
+
+/// A read the Hub (or the relay in front of it) answered with an HTTP error. It IS a [StateError], with
+/// the message the transports always used, so every existing `on StateError` and message check keeps
+/// working; it additionally carries the status so a caller can tell "your authorization was rejected"
+/// (401) from "you may not view this" (403) from "the Hub is having trouble" without parsing text.
+/// [statusCode] is the only structured field — the message holds the response body and must not be
+/// shown to a homeowner or logged.
+class HubReadException extends StateError {
+  final int statusCode;
+  HubReadException(this.statusCode, [String detail = '']) : super('read failed: $statusCode${detail.isEmpty ? '' : ' $detail'}');
+}

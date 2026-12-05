@@ -405,6 +405,45 @@ final heroBytesProvider = FutureProvider.family<Uint8List?, String>((ref, path) 
   return bytes;
 });
 
+/// The active Home's cameras (§ camera foundation): the list, read through the SAME authenticated
+/// connection every other read uses. It watches `connectionManagerProvider`, which is rebuilt on every
+/// Home switch and sign-out, so the previous Home's controller is disposed (its in-flight read
+/// abandoned, its cameras forgotten) before the next Home's exists. Only id/name/room are ever kept.
+/// A simulated residence has no cameras to report, so it reads an honestly empty list.
+/// How long an initial camera load waits for a reconnecting Hub (a seam so tests need no real minutes).
+final cameraReconnectGraceProvider =
+    Provider<Duration>((ref) => CamerasController.defaultReconnectGrace);
+
+final camerasControllerProvider = Provider<CamerasController>((ref) {
+  final sim = ref.watch(simulatedResidenceProvider);
+  final CamerasController controller;
+  if (sim != null) {
+    controller = CamerasController(CamerasRepository((_) async => const {'cameras': <Object?>[]}));
+  } else {
+    final manager = ref.watch(connectionManagerProvider);
+    controller = CamerasController(CamerasRepository(manager.get),
+        connection: manager.state,
+        initial: manager.current,
+        reconnectGrace: ref.watch(cameraReconnectGraceProvider));
+  }
+  ref.onDispose(() => unawaited(controller.dispose()));
+  return controller;
+});
+
+final cameraListProvider = StreamProvider<CameraListState>((ref) async* {
+  final controller = ref.watch(camerasControllerProvider);
+  // Listen BEFORE the first yield: the controller's changes are a broadcast stream, so anything it
+  // emitted while this generator was suspended would otherwise be lost.
+  final queue = StreamController<CameraListState>();
+  final sub = controller.changes.listen(queue.add);
+  ref.onDispose(() {
+    sub.cancel();
+    queue.close();
+  });
+  yield controller.state;
+  yield* queue.stream;
+});
+
 /// Setting an Experience: the Hub orchestrates; this only asks and follows the run (ADR 0102, D8).
 final experienceActivationsProvider = Provider<ExperienceActivations>((ref) {
   final acts = ExperienceActivations(

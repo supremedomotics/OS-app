@@ -7,6 +7,36 @@
 
 ## Critical
 
+### F2/F3 security architecture — IN PROGRESS (Phase 1 under way; see `SESSION_HANDOFF.md`)
+- **Completed (uncommitted):** fail-closed Hub identity loading, atomic secret writes, production requires a persistent secrets dir,
+  one identity for mDNS + context.
+- **Completed (uncommitted, iteration 3):** private-secret permission policy + startup enforcement (identity, credential, Mobile registry), per-file
+  `harden_secrets_dir` for install/restore/recover (symlink-safe), umask-proof 0600 temp files, backup archive private from creation, durability tests.
+- **Completed (uncommitted, iteration 3.1):** three secret classes (identity / private / shared) with in-place migration of legacy root-owned files, race-safe descriptor-based shell hardening,
+  read-back + classified durability with first-boot rollback, conservative stale-temp sweep.
+- **CRITICAL — do not deploy the working-tree gateway to 192.168.0.225 before the layout migration:** its secrets dir is `u:supreme:rwx #effective:r-x` and `hub_identity` is root-owned. Iteration 4 fixed the repo side (ACL policy, effective-permission audit,
+  explicit unwritable-dir error, registry, identity continuity anchor) but the LIVE Hub still has the broken ACL state; repairing it (`apply_secrets_dir_policy`/recover.sh) or migrating to the isolated layout needs your explicit approval.
+- **Open after iteration 4:** verify on Ubuntu 26.04 (systemd 259, uutils coreutils, sudo-rs) in the Layer C VM; document `SUPREME_ACCEPT_IDENTITY_FINGERPRINT` in gateway.env.template; optional DB-side identity pin; anchor migration in the S2 script;
+  decide registry-corrupt behaviour (deny-all + keep serving, as now, vs refuse to boot); atomic create-if-absent for first-boot identity.
+- **BLOCKED — live Hub baseline (192.168.0.225):** not reachable from the cloud session. Run `hub-baseline-readonly.sh` on the Hub as root (read-only, no secret values) and share the output, or
+  connect a LAN computer to the session. Until then every live-Hub fact (users/groups, ACLs, identity presence and fingerprint, sudoers/NoNewPrivileges, write locations, backups) is unverified.
+- **DESIGN (approved target; validate against the live baseline before implementing) — gateway isolation (A+C):** dedicated `supreme-gateway` uid; private secrets (`hub_identity`, `hub_credential`, `mobile_authorizations`, future TLS key) in a gateway-owned
+  `StateDirectory` (0700, no ACL, never generally writable); root-managed shared secrets dir becomes gateway READ-ONLY (ACL removed; driver key minted at install only); per-unit `InaccessiblePaths`/`ProtectProc`
+  on the five other services; identity-continuity guard so the cutover can never silently mint a new identity; script-driven, fingerprint-verified, rollback-safe migration. Owner decisions listed in the assessment.
+- **DECISION NEEDED (deployment change, not made):** to fully close the shell race and to keep the Hub identity away from the other `supreme`-uid services (nats, streamer, appletv, ai, commissioning),
+  either move gateway-written secrets to a gateway-owned directory with the shared secrets dir made root-only-writable, and/or add per-unit `InaccessiblePaths=` for `hub_identity`, and/or give the gateway its own user.
+  Trade-offs: install/restore/backup path changes + a one-time data migration; unit-file changes per service; a separate user touches every shared path (data dir, NATS creds).
+- **Open (superseding the iteration-3 list below):** corrupt `mobile_authorizations` silently loads empty; permission verdicts via `console.warn` not pino; `/proc` required by the shell hardening; unconfirmed durability on
+  filesystems without directory fsync; run `recover.sh` once on previously-restored Hubs is no longer required for the gateway (it self-migrates) but still tidies group-readable files.
+- **Open from iteration 3 (superseded where noted above):** run `recover.sh` on Hubs previously restored by the old script (tolerated-but-logged until then); clean stale `*.tmp-*`;
+  corrupt `mobile_authorizations` silently loads empty; route permission verdicts to the pino logger; shell check-then-act window.
+- **Next:** fingerprint v2 (TS+Dart
+  vector) → Phase 2 Hub TLS (key, cert, HIK endorsement, `/v1/trust/*`, :7273, mDNS TXT) → merge gate (needs approval) → Phase 3+.
+- **Unmeasured / not validated:** RSA-2048 on real Hub hardware; Dart pinning + WS headers on Android/iOS; broker TLS validation.
+- **Owner decisions open:** RSA-2048 vs P-256; identity key in backups; legacy window length; per-pairing owner approval; remote
+  high-risk commands before E2E; per-Home Mobile keys; merge approach.
+- Identity-fault degraded mode (installer UI instead of refusing to boot); clean up abandoned `*.tmp-*` secret files.
+
 ### Mobile authorization — F1 / F1.1 (server and Dart client done, uncommitted F1.1)
 - **Completed:** gateway signed refresh (`e8c2b0e`); Dart client with persisted expiry, automatic renewal, bounded retry,
   per-Home isolation, LAN + broker routes (F1.1, see `SESSION_HANDOFF.md`).
@@ -581,6 +611,8 @@
 ---
 
 ## High
+
+- [ ] Flutter camera live view (phase 3+): needs Hub-side authenticated media (stream auth, no credential-bearing `rtsp` in `/v1/cameras/:id/stream`, a certificate/route Mobile can trust, remote media path) BEFORE adding `flutter_webrtc`; then WebRTC player + HLS fallback, lifecycle, landscape. See SESSION_HANDOFF.md.
 
 ### Production Readiness Audit — High-priority findings (batch)
 - **Description:** From `docs/architecture/SupremeOS-Production-Readiness-Audit.md` §9
@@ -1501,6 +1533,8 @@
 ---
 
 ## Completed
+
+- [x] Flutter Mobile camera foundation phases 1–2 (CameraView/repository/controller/provider + Cameras layer from Control and Spaces; no playback) — see SESSION_HANDOFF.md.
 
 > High-level milestones only — see `git log` for full commit-level history, and
 > `PROJECT_CONTEXT.md` §6 for what each milestone actually delivers.

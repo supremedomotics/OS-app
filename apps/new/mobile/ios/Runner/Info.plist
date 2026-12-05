@@ -75,5 +75,14 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<!-- iOS/iPadOS 14+: finding the Hub on the home network (mDNS `_supremeos._tcp`, see
+	     hub_defaults.dart) and talking to it over the LAN needs the Local Network permission; without
+	     these keys the system silently blocks it and no prompt is ever shown. -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>SupremeOS connects to your SupremeOS Hub on your home network to show and control your residence.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_supremeos._tcp</string>
+	</array>
 </dict>
 </plist>

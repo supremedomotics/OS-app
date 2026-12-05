@@ -161,7 +161,7 @@ class RemoteHubTransport implements HubTransport {
       if (ifNoneMatch != null) 'if-none-match': ifNoneMatch,
     });
     if (res.statusCode == 304) return HubBytes(notModified: true, etag: ifNoneMatch);
-    if (res.statusCode >= 400) throw StateError('read failed: ${res.statusCode}');
+    if (res.statusCode >= 400) throw HubReadException(res.statusCode);
     return HubBytes(
         bytes: res.bodyBytes,
         contentType: res.headers['content-type'],
@@ -176,7 +176,7 @@ class RemoteHubTransport implements HubTransport {
       throw StateError('Hub went offline mid-session (hub_offline)');
     }
     if (res.statusCode >= 400) {
-      throw StateError('read failed: ${res.statusCode} ${res.body}');
+      throw HubReadException(res.statusCode, res.body);
     }
     return res.body.isEmpty
         ? const {}

@@ -4,6 +4,190 @@
 > what changed *since the previous handoff*, not the whole project history (that's
 > `PROJECT_CONTEXT.md`). Keep it concise.
 
+## Session: Flutter Mobile — Camera foundation (phases 1–2, UNCOMMITTED, no playback)
+
+**Scope:** Flutter only (`apps/new/{shared,mobile}`); no Hub/Gateway/driver/server change, no live-Hub contact. Follows the camera investigation: Flutter had no camera layer at all.
+**Phase 1 (shared):** `CameraView {id,name,roomId}` (`shared/lib/src/cameras/camera.dart`) — `streamUrl`, `snapshotUrl`, RTSP/credentials/query strings are never read (parser takes three named fields; a name that is an address is replaced). `CamerasRepository` reads ONLY `v1/cameras` through the existing authenticated transport (`ConnectionManager.get` → `HttpHubTransport`), classifies failures (`authExpired` 401 / `notPermitted` 403 / `unreachable` / `malformed`) and never keeps the underlying message. `CamerasController`: loading/loaded/empty/error, generation-numbered refresh (a newer read supersedes an older one), connection-aware (waits for an authenticated link, re-reads on reconnect, `authenticationFailed` → authExpired + cameras cleared), `dispose()` abandons in-flight reads. `groupCameras()` groups by space.
+**Home isolation:** the controller is built from `connectionManagerProvider` (rebuilt on every Home switch / sign-out), so the old Home's controller is disposed and its late answer is dropped; tests cover it through the real providers.
+**Phase 2 (mobile):** `features/cameras/cameras_layer.dart` — a Layer like Devices (not a new destination): overview grouped by room with counts, `CameraCard` (neutral drawn plate, no picture), camera sheet (name, room, honest "Live view isn't available in this version yet."), loading/empty/error states (retry only where a retry can help). Entries: Control ("Cameras · N", only once the Hub reported some) and the Space page (only for rooms with cameras → room-scoped layer). Shared Layer pieces moved out of `devices_layer.dart` into `_shared/layer_parts.dart` (Devices unchanged in behaviour). Providers `camerasControllerProvider`/`cameraListProvider` live in `main.dart` with the others; a simulated residence reports an honestly empty list.
+**Found + fixed on the way:** `StreamProvider` over a broadcast stream lost an emission made while its generator was suspended — `cameraListProvider` now subscribes before its first yield.
+**Tests:** shared 522 (new: camera, groups, repository incl. real `HttpHubTransport` with a mock client, controller), shared_ui 87, mobile 168+ (new: cameras widget/nav/responsive 390/834/1440, providers lifecycle/Home switch/logout), touchpanel 27; `flutter analyze` clean on all four. Flutter was run as the non-root `ubuntu` user against a mirror of the repo (the repo itself got no build artifacts).
+**Not done (future WebRTC iteration):** no playback, no snapshot, no `/v1/cameras/:id/stream` call. Blocked on Hub-side items from the investigation: unauthenticated `/stream/*`, credential-bearing `rtsp` entry in the stream response, Caddy :443 + internal-CA certificate vs Mobile's channel, no remote media path, no authenticated snapshot route. Also needs approval for `flutter_webrtc` + platform keys (Android INTERNET/cleartext, iOS ATS/local-network).
+
+## Session: Iteration 4 — CORRECTIVE: ACL-mask regression, atomic-write explicitness, registry, identity continuity (UNCOMMITTED, awaiting review)
+
+**DO NOT DEPLOY the working-tree gateway build to 192.168.0.225.** The live Hub's secrets dir has `user:supreme:rwx  #effective:r-x` (mask r-x) and a root-owned `hub_identity`:
+the new build's identity migration and registry writes need DIRECTORY write, so it would refuse to start (now with an explicit diagnosis). The layout must be fixed first (S6 — NOT started). No live Hub contact this iteration.
+
+**Root causes (all [R] verified, reproduced on a real ext4 filesystem with real ACLs):**
+1. *ACL mask*: chmod on an ACL'd directory rewrites the MASK. `ensure_driver_secret_encryption_key` (run by every `load_secrets`, i.e. every update), install's persist_secrets, and my own Iteration-3
+   `harden_secrets_dir` all chmod'ed the secrets dir; only install/restore/recover re-ran setfacl, update.sh never did. Even a fresh install ended effective r-x. The audit grepped for the
+   `user:supreme:rwx` ENTRY line (blind to `#effective`) and expected mode 0750 — it passed the broken state and would have failed a healthy one (0770 display).
+2. *Atomic writes* surfaced a bare EACCES from openSync with no diagnosis. 3. *Registry*: touchLastSeen rewrote+fsynced the whole file per authenticated request (measured 1000 writes/1000 touches);
+   a corrupt or EMPTY file was read as "no authorizations" and then overwritten. 4. *Identity*: nothing recorded that an identity had been commissioned, so a missing file meant first boot.
+5. (review) the unauthenticated-reachable pairing path returned the raw corrupt-registry message in a 500; (review) `_SUPREME_HARDEN_TEST_HOOK` made a ROOT script execute any file named in an env var.
+
+**Implemented:** `apply_secrets_dir_policy` (ONE atomic `setfacl --set`, no chmod, clears default ACLs, verifies effective rwx, logs any repair it makes) used by install/update(load_secrets)/restore/recover/harden;
+`audit_secrets_dir_policy` (exact entry set, `#effective`, default ACLs, extended file ACLs, and the kernel's own `runuser … test -w`) used by security-audit.sh; harden strips file ACLs; policy param
+`gateway-write=no` for the future root-managed shared dir. TS: `SecretDirectoryNotWritableError` + `assertWritable()` (registry refuses to START on an unwritable dir); no in-place fallback anywhere.
+`MobileAuthorizationRegistry`: cached, pairings/revocations persist immediately, last-seen debounced (60 s trailing, flushed on shutdown), corruption => deny-all, never written, 503 generic to clients.
+`hub_identity_anchor` (public facts only, in the secrets dir, NOT the DB): missing identity + anchor => `IdentityContinuityError`; different identity => refused unless `SUPREME_ACCEPT_IDENTITY_FINGERPRINT=<new fp>`;
+pre-guard Hubs get the anchor recorded (no lockout). Hook seam now runs shell FUNCTIONS only.
+**Files:** modified `services/gateway/src/{secrets.ts,hub-agent.ts,mobile-pairing.ts,context.ts,http-errors.ts,routes/pairing.ts}`, `infra/native-linux/{lib/common.sh,install.sh,restore.sh,recover.sh,security-audit.sh}`,
+tests `secrets-durability`, `secret-migration`, `secret-temp-sweep`, `secrets-permissions.test.sh`; new `services/gateway/src/{secret-writes,mobile-registry,mobile-registry-corrupt.e2e,identity-continuity}.test.ts`, `infra/native-linux/tests/secrets-acl.test.sh`.
+**Tests (red first each time):** gateway **115 files / 815 tests** (was 111/743), tsc clean, hub-identity 18, broker 24, `secrets-acl.test.sh` 67 (real ACLs; includes the Hub's exact state, the real security-audit.sh exiting ISSUES FOUND on it,
+a no-write-window test: 150 policy re-applications while a real unprivileged uid hammers the dir = 0 denials), `secrets-permissions.test.sh` 56, deployment regression 89/6 (the identical 6 host-dependent NATS checks). Real-uid tests ran as uid 65534.
+**Mutations:** ~60 across the three layers; every one killed except 2 EQUIVALENT (setfacl derives the same mask when `m::rwx` is omitted; registry `find()` corrupt-guard is redundant with the empty cache).
+Mutation analysis found real test gaps (effective-perm layer, kernel probe, post-condition) — closed with fault-injection shims.
+**Remaining:** NOT run on Ubuntu 26.04/systemd 259/uutils coreutils/sudo-rs (tests ran on 24.04, mawk, GNU coreutils 9.4) — needs the Layer C VM; DB-side identity pin not implemented (the anchor is independent of the DB by design; a DB pin
+would only be a second witness); first-boot creation uses rename (two simultaneous creators could overwrite — not reachable with one gateway process); anchor lives in the gateway-writable dir (a same-uid compromise can delete it);
+`MobileRegistryCorruptError` degrades Mobile access only (Hub keeps serving) — decide if that is preferred over refusing to boot; an identity-anchor is also not yet migrated by any script (S2). Docs for `SUPREME_ACCEPT_IDENTITY_FINGERPRINT` still to add to gateway.env.template.
+
+## Session: Gateway isolation — live-Hub (192.168.0.225) inspection BLOCKED; collector built (nothing implemented, nothing touched on the Hub)
+
+**The Hub is not reachable from this cloud session.** Evidence: ping no reply, tcp/22 and tcp/7272/8080 closed; tcp/80 and tcp/443 "open" — but identically for 192.168.0.226, 192.168.77.77 and
+10.254.254.254, and a TLS handshake to any of them returns a certificate issued by the sandbox's own egress-gateway CA for whatever name is requested. Those open ports are the egress proxy answering for every
+address, NOT the Hub. `list_computer_folders` is empty (no user computer connected), and no SSH key/config exists here. So NO live fact about the Hub has been established: version, OS, units, users, ACLs, identity
+file, fingerprint, pairing, broker, backups, sudoers are all UNVERIFIED. Nothing on the Hub was read, changed, restarted or deployed.
+**Built (outside the repo, scratchpad):** `hub-baseline-readonly.sh` — read-only collector (no writes/restarts/docker exec; prints metadata, counts, env-var NAMES and the public identity fingerprint only; never log lines or
+values). Rehearsal-tested here against a fake layout with a real generated identity: 12/12 checks — no leak of private key, token/DB/relay values, mobile ids or public keys; fingerprint == repo `publicKeyFingerprint()`;
+tree byte-identical before/after; degrades cleanly on a non-Hub. **Repo baseline re-verified:** HEAD `a1ad3bc`, 16 modified + 6 untracked; gateway 111 files/743 tests (one earlier full run had 1 failure in
+`rtsp-camera.e2e.test.ts` — a 500 ms real-network-scan test in untouched code; 3/3 pass in isolation and the next full run was 743/743, so classified a load flake), tsc clean, hub-identity 18, broker 24, secrets shell 51/51.
+**Needed to proceed:** the collector's output from the real Hub (or a session running on a computer that can reach it). Implementation of the isolation work is NOT started; the approved design stands but must be
+validated against that baseline first.
+
+## Session: Gateway security-isolation architecture assessment (DESIGN ONLY — nothing implemented, awaiting owner approval)
+
+No code, script, unit, ACL or deployment change. Evidence: all six native units (gateway, ai, appletv, commissioning, nats, streamer) run as the same `supreme` uid/gid, none sets
+`InaccessiblePaths`/`TemporaryFileSystem`/`ProtectProc`; `ProtectSystem=strict` makes paths read-only, not unreadable; only gateway code reads/writes `hub_identity`, `hub_credential`,
+`mobile_authorizations`, `driver_secret_encryption_key`; compose mounts the secrets volume only into `gateway`, but the gateway image has no `USER` (root in container) and compose sets no `cap_drop`/`read_only`.
+Recommendation: **A (dedicated `supreme-gateway` uid + gateway-owned StateDirectory for private secrets + root-managed read-only shared secrets) layered with C (per-unit InaccessiblePaths/ProtectProc)**;
+B (helper) only as a future signing oracle tied to the secure-element roadmap. Full design, migration, rollback and test plan were presented in chat; decisions needed are listed in TODO.md.
+
+## Session: F2/F3 security loop — Phase 1 iteration 3.1: permission classes, race-safe hardening, durability, stale temps (UNCOMMITTED, awaiting review)
+
+Branch `ccr-9def36f2-4lfmxo` at `a1ad3bc`; working tree = iterations 1, 2, 3 and this one. Nothing committed, pushed, merged, rebased or cherry-picked.
+**This REPLACES parts of the iteration-3 handoff below:** the "tolerate legacy root:supreme 0640" policy, the `assertPrivate` API and the "shell race / stale temp / durability" limits.
+
+**Deployment facts verified:** every native service (gateway, ai, appletv, commissioning, nats, streamer) runs as the SAME `supreme` user, so file modes cannot separate the
+gateway's keys from those services (only from other accounts; `common.sh` documents that no other account — caddy included — is in the group). The secrets dir is
+`root:supreme` 0750 + ACL `u:supreme:rwx`, so the supreme user can already replace ANY entry there: root ownership of a file inside gives no integrity against that uid.
+
+**1. Three permission classes** (`SecretClass`, `SecretStore.assertPermissions(name, klass)`; replaces `assertPrivate`):
+`identity` (`hub_identity`): owned by the gateway account, exactly 0600; group bits on our own file → tightened; a ROOT-owned legacy file (old restore/recover left
+`root:supreme` 0640) is **migrated** — bytes read through the validated fd and atomically rewritten as OUR 0600 file, byte-identical, no root needed (directory write comes from the ACL) — never
+tolerated; migration impossible (EACCES/EROFS/sticky dir…) → FAIL; foreign owner other than root, or group-writable foreign → FAIL, neither read nor copied.
+`private` (`hub_credential`, `mobile_authorizations`): as identity, except if migration is impossible a group-READ-only file is tolerated loudly (the cloud credential is optional; local
+control must not depend on it). `shared` (`driver_secret_encryption_key`, now checked in `resolveDriverSecretEncryptionKey`): root or gateway owner, no world bits, no group-write, never modified.
+Legacy policy: finite and self-healing — the first boot of the new gateway migrates in place; nothing is regenerated; a corrupt legacy file is migrated verbatim then rejected as `HubIdentityFaultError`.
+**2. Shell race:** `harden_secrets_dir` → `_harden_one_file`: open ONE descriptor (`<>`, so a swapped-in FIFO cannot block root), require it to be a regular file AND the same
+dev:inode as the entry (`stat` without `-L`), then `chown`/`chmod` through `/proc/<BASHPID>/fd/<n>` (the inode held, not the path). No usable /proc ⇒ fail closed, no path fallback. A swap before open,
+between open and verify, or after verify cannot reach another file. Abandoned `*.tmp-*` copies of a secret get that secret's policy. Return 0/1/2 as before. **Not closed:** the directory stays
+gateway-writable (so the gateway can create its own secrets); making it root-only would remove the race entirely but needs the gateway's secrets in a gateway-owned directory — a deployment ownership/ACL change NOT made (see TODO).
+**3. Durability** (`WriteReceipt`, `SecretDurabilityError{committed}`): create `wx+` 0600 → fchmod → write → fsync → **read back and compare** → rename → directory fsync. Outcomes: durable;
+directory fsync unsupported (EINVAL/ENOTSUP/EOPNOTSUPP/ENOSYS) → value in place, receipt `durable:false`; real failure at the directory step (EIO/ENOSPC/EACCES/…) → throws, `committed:true`; any failure before
+rename (incl. read-back mismatch) → previous value intact, no temp. First-boot identity (`loadOrCreateHubIdentityDetailed`): `durable` / `unconfirmed` (logged at ERROR, never called durable) / `volatile`; a real
+durability failure REMOVES the file it just created and throws. **Unavoidable:** after the rename the previous value cannot be restored (harmless for identity — it is never rewritten except byte-identically).
+**4. Stale temps** (`sweepStaleTemps`, run at identity load, never fatal): exact `<name>.tmp-<pid>-<t>[-<hex>]` names only; lstat; regular file, ours, nlink 1; age ≥ 10 min; kept while the writer pid is alive unless > 24 h;
+future mtime kept. Temp names gained a random suffix.
+
+**Files:** modified `services/gateway/src/{secrets.ts,hub-agent.ts,mobile-pairing.ts,bootstrap.ts}`, `infra/native-linux/lib/common.sh`, tests `secret-permissions.test.ts`, `secrets-durability.test.ts`,
+`hub-identity-load.test.ts` (earlier) and `tests/secrets-permissions.test.sh`; new `services/gateway/src/{secret-migration.test.ts,secret-temp-sweep.test.ts}`. (`bootstrap.ts` only gained `export` + one check.)
+**Tests (real filesystem; the migration tests run the REAL gateway code as uid 65534 `nobody`, in a child process, against a root-owned legacy layout — NOT systemd, NOT a real Hub, NOT a device):**
+red first: 44 (classes) + 17 (durability) + 15 (sweep) TS tests and 7+4 shell tests failed before each implementation. Final: gateway **111 files / 743 tests** (iteration-3 baseline 109 / 684), `tsc` clean,
+hub-identity 18, tunnel-broker 24, `secrets-permissions.test.sh` **51/51**, `deployment-regression.test.sh` 89 pass / 6 fail = the identical 6 host-dependent NATS checks that fail on the untouched tree.
+Includes a real 4-process concurrent-writer test against an aggressive sweeper (no live temp removed, final file always one complete value).
+**Mutations:** ~40, all killed except two EQUIVALENT: read-back length check alone (the content compare and size check cover it) and the explicit no-/proc check (the type check also rejects the empty stat). Mutation analysis found
+REAL bugs in my own first shell version: a bare `exec … 2>/dev/null` silently redirected stderr for the rest of the shell, `$$` fails inside a subshell (now `$BASHPID`), and `stat -L` on the path would have missed a pre-open symlink swap.
+**Self-review (by me, not a separate agent) found and fixed:** a foreign file owned by an UNRELATED non-root account was migrated (now only root-owned legacy files are); abandoned `hub_identity.tmp-*` copies were being set root:group 0640 by the script.
+
+**Remaining risks:** the directory is still gateway-writable (above); services sharing the `supreme` uid can all read the identity regardless of mode (a systemd `InaccessiblePaths=` per unit or a separate gateway user would be needed — not done);
+`/proc` is required by the shell hardening; a first-boot identity on a filesystem that rejects directory fsync is only `unconfirmed`; corrupt `mobile_authorizations` still loads as empty; stale temps hold secrets until swept (next gateway start);
+permission verdicts use `console.warn`; not run on a real Hub, with real systemd, or on Docker. **Next:** await your review; then iteration 4 (fingerprint v2) — NOT started.
+
+## Session: F2/F3 security loop — Phase 1 iteration 3: secret-file permissions + startup enforcement (UNCOMMITTED, awaiting review)
+
+Branch `ccr-9def36f2-4lfmxo` at `a1ad3bc`, working tree = iterations 1–2 + this one, nothing committed/pushed/merged.
+
+**Deployment facts verified (not assumed):** native-linux runs the gateway as `supreme`, secrets dir `root:supreme` 0750 + ACL `u:supreme:rwx`;
+root MINTS `token-secret`, `postgres-password`, `driver_secret_encryption_key` (0640 `root:supreme`, read by the gateway through the group — by design);
+the gateway WRITES `hub_identity`, `hub_credential` (mTLS device key) and `mobile_authorizations`. Compose mounts a volume at `/data/secrets`.
+`restore.sh`, `recover.sh` AND `install.sh persist_secrets()` each ran a blanket `chmod 0640 "$SECRETS"/*` (+ `chown -R root:supreme`): that loosened
+and root-owned the gateway's private keys, and — because the glob follows symlinks and the gateway user can create entries in that dir — let a
+planted symlink make root's recover/restore chmod an arbitrary file. `backup.sh` ran `tar` under the default umask: the archive (it contains the
+identity key) was 0644 until a later chmod.
+
+**Policy (decided + implemented):** `SecretStore.assertPrivate(name)` — opened `O_NOFOLLOW|O_NONBLOCK`, `fstat`/`fchmod` on that fd (no path race, no
+symlink following, a FIFO can't hang boot). absent→ok; symlink/dir/FIFO→FAIL; world-writable dir→FAIL; any world bit→FAIL (key may be exposed, a human
+decides); group bits + owned by us→tighten to 0600 and log; group-read + owned by someone else (legacy `root:supreme` 0640)→TOLERATE with a logged verdict
+(failing would lock out already-restored Hubs; exposure is the service's own group); group-write + not ours→FAIL; Windows→not enforced, reported
+`unsupported-platform`. Enforced once at startup for `hub_identity` (loader), `hub_credential` (HubAgent ctor) and `mobile_authorizations` (registry ctor);
+`SecretPermissionError` never contains contents. `set()` now `fchmod`s the temp file to 0600 BEFORE writing (a hostile umask used to be able to leave it 0200).
+Shell: ONE `harden_secrets_dir` in `lib/common.sh` (private three → `SUPREME_USER:GROUP` 0600; everything else → `root:GROUP` 0640; `find -type f` only; return
+1 = chmod/chown failed, 2 = stray non-regular entries warned about; install.sh aborts only on 1) used by install/restore/recover; `backup.sh` tars under `umask 077`.
+
+**Crash-durability review (iteration 1 code):** temp created `wx` (exclusive, never reuses a path) ✔; private before any byte ✔ (added fchmod); file fsync before rename ✔;
+rename atomic on one filesystem ✔; directory fsync present but best-effort (a refusal is accepted: the value is in place; a crash may then roll back to the previous
+whole value) ✔ tested; any failure at open/chmod/write/fsync/rename leaves the previous secret and no temp file ✔ tested (6 injected stages); a temp name
+(`name.tmp-…`) is not a valid secret name so it can never be read as one ✔. Not done: stale `*.tmp-*` files after a crash are not cleaned (they hold a full copy of an
+UNACTIVATED value, 0600, same owner); first-boot identity could vanish if power fails between rename and directory fsync on a filesystem that rejects directory fsync
+(then regenerated — nothing has used it yet except possibly mDNS/pairing within that window).
+
+**Files:** modified `services/gateway/src/{secrets.ts,hub-agent.ts,mobile-pairing.ts,hub-identity-load.test.ts}` (the last: fixtures now 0600),
+`infra/native-linux/{lib/common.sh,restore.sh,recover.sh,install.sh,backup.sh}`; new `services/gateway/src/{secret-permissions.test.ts,secrets-durability.test.ts}`,
+`infra/native-linux/tests/secrets-permissions.test.sh`.
+**Tests (real filesystem in tmp dirs; NO device, NO real Hub, NO systemd):** before implementing, 17 new TS tests failed (incl. real defects: umask→0200 file,
+world-readable and symlinked identity accepted). After: gateway 109 files / 684 tests (was 107/639), `tsc` clean, hub-identity 18, tunnel-broker 24, `secrets-permissions.test.sh`
+27/27 (red 0/7 before), `deployment-regression.test.sh` 89 pass / 6 fail — the 6 are the SAME host-dependent NATS checks that fail on the untouched tree (no
+`nats-server` in this sandbox). Tests that need another uid run only as root (they ran: this sandbox is root).
+**Mutations (all killed, files restored byte-identical, `cmp` verified):** startup enforcement removed (3), O_NOFOLLOW removed (2), world-bit check removed (9), tighten-when-not-ours (2),
+group-write tolerated (1), world-writable dir allowed (1), no fchmod before write (5), non-exclusive temp (1), file fsync skipped (2), directory fsync skipped (1), registry
+enforcement removed (1), warning removed (1); shell: private→0640 (5), no `-type f` (2), restore.sh not calling it (1), recover.sh blanket glob back (1). No survivors.
+
+**Remaining risks:** shell check-then-act window between `find` and `chmod` (an attacker already running as the gateway user could swap a regular file for a symlink in that
+instant; closing it needs a root-only directory, which conflicts with the runtime ACL); Hubs already restored with the old scripts keep root:supreme 0640 `hub_identity` until
+`recover.sh` is run (the gateway tolerates and logs it); a corrupt `mobile_authorizations` file still loads as an empty list (fail-closed for access, but the file is
+overwritten by the next write); HubAgent and context still hold separate store instances over the same file; permission enforcement uses `console.warn` (journal), not the pino logger.
+**Next recommended increment:** iteration 4 = fingerprint v2 (TS + Dart parity vector; Dart cannot run in this sandbox) — NOT started, awaiting your review.
+
+## Session: F2/F3 security loop — Phase 0 evidence + Phase 1 (iterations 1–2, UNCOMMITTED, awaiting review)
+
+Branch `ccr-9def36f2-4lfmxo` at `a1ad3bc` (verified clean and equal to its remote at the start). Nothing committed or pushed;
+`origin/main` not merged (merge gate not reached; `git fetch` + `git merge-tree` only, which wrote one unreferenced tree object).
+Baseline architecture: the F2/F3 report in this conversation (trust model, QR ceremony, endorsement encoding, roadmap).
+
+**Phase 0 evidence (scratch, x86_64 dev box — NOT Hub hardware, NOT a device):** `node-forge` RSA-2048 keygen ~17–60 ms, Node
+native ~42–98 ms, P-256 <1 ms; forge can sign a cert with a Node-generated RSA key (47 ms) and Node's `X509Certificate` parses it;
+forge CANNOT read an EC key ("Unknown OID"), so P-256 needs another X.509 builder (no `@peculiar/x509` etc. in the tree; the
+`openssl` CLI exists on this box only). RSA-2048 on the real Hub hardware is unmeasured. **Not done (no tooling here):** Dart pinning
+on Android/iOS, WS headers with a custom client (no `flutter`/`dart` on PATH; Flutter must not run as root), broker TLS validation.
+
+**Iteration 1 — fail-closed Hub identity + atomic secret writes.** Before: `loadOrCreateHubIdentity` regenerated the identity on
+ANY parse failure and `FileSecretStore.set` was an in-place `writeFileSync`, so a power loss mid-write became a silent new identity.
+After: absent secret = first boot (generate); present-but-unusable (bad JSON, empty file, wrong fields, non-Ed25519, public key not
+matching the private key, malformed hubUuid) throws `HubIdentityFaultError` and the file is left untouched; valid identities load
+unchanged. `set` writes `<name>.tmp-<pid>-<t>` (`wx`, 0600) in the same dir, fsyncs, renames, best-effort dir fsync.
+**Iteration 2 — production must persist the identity.** `assertSecureConfig` refuses production without `SUPREME_SECRETS_DIR`
+(compose and the native-linux `gateway.env.template` both set it); `main.ts` advertises `ctx.hubIdentity` over mDNS instead of
+loading a second copy from a second store (they could differ when the store is in-memory).
+
+**Files:** `services/gateway/src/{secrets.ts, hub-agent.ts, config.ts, main.ts}`; tests `hub-identity-load.test.ts` (new, 14),
+`secrets.test.ts` (+4), `config.test.ts` (+3, 1 env fixed), `security.e2e.test.ts` (1 production fixture now sets a secrets dir).
+**Results (integration/unit, real files in tmp dirs, NO device/hardware):** gateway 107 files / 639 tests pass (baseline 106 / 618);
+`tsc --noEmit` clean; hub-identity 18, tunnel-broker 24. **Mutations (each fails the suite, then restored byte-identical):** key-match
+check removed (2 fail), regenerate-on-corrupt (3), RSA accepted (1, needs both type checks removed — the private-key check alone is
+redundant), in-place write (2), production secretsDir check removed (1).
+**Two existing tests encoded the unsafe allowance** (production config without a secrets dir) and were given the setting every real
+deployment has; the check was not loosened.
+
+**Limits / unresolved:** a corrupt identity now stops the Hub from booting (explicit installer action: restore from backup, or move
+the file aside to become a new Hub) — there is no degraded "identity-fault" mode serving an installer UI yet, and a systemd restart
+loop may trigger the existing auto-rollback; `HubAgent` still builds its own store (same file in production; separate in dev);
+abandoned `*.tmp-*` files after a crash are never cleaned up; `restore.sh` and `recover.sh` still `chmod 0640` the secrets (looser
+than the 0600 the store writes) — NEXT; fingerprint v2 not done.
+**Next:** iteration 3 permissions (`restore.sh`/`recover.sh`, startup mode check), iteration 4 fingerprint v2 (TS + Dart parity vector),
+then Phase 2. Owner decisions still open (report §13): RSA vs P-256, identity in backups, legacy window, etc. Merge gate before Phase 3.
+
 ## Session: F1.1 — Dart Mobile client for the signed authorization refresh (uncommitted, awaiting approval)
 
 The Mobile half of the protocol the gateway ships since `e8c2b0e`. **No gateway protocol change.** The app can now keep its
