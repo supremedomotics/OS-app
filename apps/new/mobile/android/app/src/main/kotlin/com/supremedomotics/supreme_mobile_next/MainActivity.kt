@@ -2,6 +2,7 @@ package com.supremedomotics.supreme_mobile_next
 
 import android.content.Context
 import android.content.Intent
+import android.net.wifi.WifiManager
 import android.os.Build
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
@@ -180,8 +181,30 @@ class MainActivity : FlutterActivity() {
         return "foreground"
     }
 
+    // Android's Wi-Fi stack filters out multicast packets not addressed to this device unless an
+    // app holds a MulticastLock. The Hub is found by mDNS (`_supremeos._tcp`, UDP multicast to
+    // 224.0.0.251:5353), so without this lock discovery succeeds only intermittently (and stops once
+    // the radio enters power save) — the app then reports "Offline" and Retry repeats the same
+    // filtered lookup. Held only while the app is visible; released in onStop to spare the battery.
+    private var multicastLock: WifiManager.MulticastLock? = null
+
+    private fun acquireMulticastLock() {
+        if (multicastLock?.isHeld == true) return
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+        multicastLock = wifi.createMulticastLock("supremeos-hub-discovery").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        multicastLock?.let { if (it.isHeld) it.release() }
+        multicastLock = null
+    }
+
     override fun onStart() {
         super.onStart()
+        acquireMulticastLock()
         RuntimeEventBridge.emitProcessStateChanged("foreground")
     }
 
@@ -191,6 +214,7 @@ class MainActivity : FlutterActivity() {
         // (`startBackgroundService()`, called from `main.dart`'s lifecycle wiring). This only
         // reports the transition so the Dart runtime's `ProcessState` reflects reality.
         RuntimeEventBridge.emitProcessStateChanged("background")
+        releaseMulticastLock()
         super.onStop()
     }
 
