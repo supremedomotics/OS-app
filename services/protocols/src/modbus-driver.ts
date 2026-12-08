@@ -31,12 +31,71 @@ interface ModbusClient {
   connectTCP(host: string, opts: { port: number }): Promise<void>;
   setID(id: number): void;
   close(cb: () => void): void;
-  readCoils(addr: number, len: number): Promise<{ data: boolean[] }>;
-  readDiscreteInputs(addr: number, len: number): Promise<{ data: boolean[] }>;
-  readHoldingRegisters(addr: number, len: number): Promise<{ data: number[] }>;
-  readInputRegisters(addr: number, len: number): Promise<{ data: number[] }>;
+  readCoils(addr: number, len: number): Promise<BitReadResult>;
+  readDiscreteInputs(addr: number, len: number): Promise<BitReadResult>;
+  readHoldingRegisters(addr: number, len: number): Promise<RegisterReadResult>;
+  readInputRegisters(addr: number, len: number): Promise<RegisterReadResult>;
   writeCoil(addr: number, value: boolean): Promise<unknown>;
   writeRegister(addr: number, value: number): Promise<unknown>;
+}
+
+/** modbus-serial's FC03/FC04 result. `data` is decoded from the response's own byte-count field,
+ * which the library does not check against the quantity requested; `buffer` holds the bytes that
+ * field claims (optional so an injected client may omit it). */
+interface RegisterReadResult {
+  data: number[];
+  buffer?: { length: number };
+}
+
+/**
+ * Returns exactly the `count` registers a read asked for, or throws. An empty, short, over-long or
+ * non-numeric response is never decoded into a value: a missing register is not zero.
+ */
+function requireRegisters(res: RegisterReadResult, count: number): number[] {
+  const { data, buffer } = res;
+  if (!Array.isArray(data) || data.length !== count) {
+    throw new Error(`modbus: expected ${count} register(s), response carried ${Array.isArray(data) ? data.length : "none"}`);
+  }
+  if (buffer !== undefined && buffer.length !== count * 2) {
+    throw new Error(`modbus: register response byte count ${buffer.length}, expected ${count * 2}`);
+  }
+  for (const v of data) {
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 0xffff) {
+      throw new Error(`modbus: register response carried an invalid value`);
+    }
+  }
+  return data;
+}
+
+/** modbus-serial's FC01/FC02 result. The library decodes 8 booleans for every byte the response's
+ * byte-count field claims, without checking that field against the quantity requested; `buffer`
+ * holds the bytes that field claims (optional so an injected client may omit it). */
+interface BitReadResult {
+  data: boolean[];
+  buffer?: { length: number };
+}
+
+/**
+ * Returns exactly the `count` coils/discrete inputs a read asked for, or throws. Bits are packed
+ * eight to a byte, so a valid response carries ceil(count / 8) data bytes and its final byte may
+ * hold up to 7 unused padding bits; those are ignored, never validated or decoded. An empty,
+ * short, over-long or non-boolean response is never decoded into a value: a missing bit is not
+ * `false`.
+ */
+function requireBits(res: BitReadResult, count: number): boolean[] {
+  const { data, buffer } = res;
+  const bytes = Math.ceil(count / 8);
+  if (buffer !== undefined && buffer.length !== bytes) {
+    throw new Error(`modbus: bit response byte count ${buffer.length}, expected ${bytes}`);
+  }
+  if (!Array.isArray(data) || data.length < count || data.length > bytes * 8) {
+    throw new Error(`modbus: expected ${count} bit(s), response carried ${Array.isArray(data) ? data.length : "none"}`);
+  }
+  const bits = data.slice(0, count);
+  if (bits.some((v) => typeof v !== "boolean")) {
+    throw new Error(`modbus: bit response carried an invalid value`);
+  }
+  return bits;
 }
 
 export interface ModbusDriverOptions {
@@ -158,6 +217,8 @@ export class ModbusProtocolDriver implements INativeProtocolDriver {
     if (!b) throw new Error(`modbus: ${deviceId} not bound for ${command.capability}`);
     this.client.setID(b.unitId);
     if (command.capability === "onoff") {
+      // `this.states` holds only device-reported (polled) values, so a toggle inverts the
+      // last state the device reported, never a value that was merely commanded.
       const prev = this.states.get(bindingKey(deviceId, "onoff"));
       const on =
         command.action === "on"
@@ -166,7 +227,11 @@ export class ModbusProtocolDriver implements INativeProtocolDriver {
             ? false
             : !(prev?.kind === "onoff" ? prev.on : false);
       await this.client.writeCoil(b.address, on);
-      this.record(b, { kind: "onoff", on });
+      // A successful Write Single Coil (FC05) response echoes the request. It proves the slave
+      // accepted the write, not the device's state. The value asked for is announced as
+      // `commanded`: never stored as this driver's state, never `observed`, never a
+      // confirmation. Only a read in `poll()` produces observed state.
+      this.announceCommanded(b, { kind: "onoff", on });
       return;
     }
     throw new Error(`modbus: unsupported command for ${command.capability}`);
@@ -203,24 +268,37 @@ export class ModbusProtocolDriver implements INativeProtocolDriver {
     if (!this.client) return null;
     if (b.capability === "onoff") {
       const fn = b.type === "discrete" ? this.client.readDiscreteInputs : this.client.readCoils;
-      const { data } = await fn.call(this.client, b.address, 1);
-      return { kind: "onoff", on: Boolean(data[0]) };
+      // A malformed response throws here, so poll() publishes nothing for this point and the
+      // last reported value (if any) is left as it was.
+      const [on] = requireBits(await fn.call(this.client, b.address, 1), 1);
+      return { kind: "onoff", on: on! };
     }
     if (b.capability === "sensor") {
       const fn = b.type === "input" ? this.client.readInputRegisters : this.client.readHoldingRegisters;
-      const { data } = await fn.call(this.client, b.address, 1);
-      return { kind: "sensor", value: (data[0] ?? 0) * b.scale, unit: b.unit, measure: b.measure };
+      // A malformed response throws here, so poll() publishes nothing for this point and the
+      // last reported value (if any) is left as it was.
+      const [raw] = requireRegisters(await fn.call(this.client, b.address, 1), 1);
+      return { kind: "sensor", value: raw! * b.scale, unit: b.unit, measure: b.measure };
     }
     return null;
   }
 
+  /** Publishes a value a command asked for, labelled `commanded`. Not stored, not de-duplicated. */
+  private announceCommanded(b: ModbusBinding, state: CapabilityState): void {
+    for (const l of this.listeners) {
+      l({ deviceId: b.deviceId, capability: b.capability, state, provenance: "commanded", ts: new Date().toISOString() });
+    }
+  }
+
+  /** Stores and publishes a value read from the device, labelled `observed`. De-duplicated
+   * against the last value the device reported. */
   private record(b: ModbusBinding, state: CapabilityState): void {
     const k = bindingKey(b.deviceId, b.capability);
     const prev = this.states.get(k);
     if (prev && JSON.stringify(prev) === JSON.stringify(state)) return; // no change → no event
     this.states.set(k, state);
     for (const l of this.listeners) {
-      l({ deviceId: b.deviceId, capability: b.capability, state, ts: new Date().toISOString() });
+      l({ deviceId: b.deviceId, capability: b.capability, state, provenance: "observed", ts: new Date().toISOString() });
     }
   }
 }
