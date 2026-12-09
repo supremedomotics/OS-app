@@ -3,6 +3,11 @@
 > What a driver's `unbind()` must release, the resource taxonomy, the patterns used
 > across the fleet, and the real leaks the platform audit found and fixed. Companion to
 > [Driver-Lifecycle.md](./Driver-Lifecycle.md) and [Driver-SDK.md](./Driver-SDK.md).
+>
+> **Guide.** Requirements DRV-RES-01..06 and gate RG-2 are defined in the
+> [Driver Engineering Master Standard](../driver-engineering/SUPREMEOS-DRIVER-ENGINEERING-MASTER-STANDARD.md).
+> This document is incorporated by reference for the cleanup *patterns*. Its audit table records a past
+> effort; it is not a current compliance claim.
 
 ## Resource taxonomy
 

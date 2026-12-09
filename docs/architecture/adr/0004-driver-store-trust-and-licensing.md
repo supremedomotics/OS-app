@@ -44,3 +44,44 @@ hub boot edge — exactly like the HA token.
   `signBundle`) holds the publisher private keys, never the hub.
 - Cross-hub backup restore requires preserving the hub backup key (sealed store);
   cross-hub *migration* uses Project Export instead.
+
+## Amendment — 2026-12-08: driver trust as actually implemented
+
+Status: the **driver** part of this decision is amended. Licensing and backup are unchanged by this
+amendment. The governing requirements are now the
+[Driver Engineering Master Standard](../../driver-engineering/SUPREMEOS-DRIVER-ENGINEERING-MASTER-STANDARD.md)
+(DRV-REL-01..05, gate RG-4) and the
+[Validation and Certification Standard §8](../../driver-engineering/Driver-Validation-and-Certification-Standard.md#8-release-process).
+
+Verified against the code (`native-linux` at `dd71f64`). The Decision above does not describe how
+driver trust works today:
+
+- The gateway **always** generates a keypair at boot, signs a catalog built in-process from
+  `FIRST_PARTY_MANIFESTS` with it, and trusts that `"supreme-dev-store"` key, **in production as well as
+  development**. A configured production store key is only added alongside it
+  (`services/gateway/src/installer-context.ts:451-458`).
+- The signed "payload" is the placeholder string `first-party:<key>@<version>`
+  (`services/drivers/src/catalog.ts:48`). `verifyBundle` is called without a payload
+  (`services/drivers/src/driver-manager.ts:345`), so the content hash is never checked.
+- Driver code is compiled into the Hub release. `DriverManager.update()` and `rollback()` change only the
+  recorded version (`driver-manager.ts:277-300`).
+- The "certification pipeline (`lintManifest` → sandbox → scan → `signBundle`)" in Consequences does
+  not exist: there is no sandbox and no driver security scan, and `lintManifest` is not run in CI.
+
+Proposed amendment (2026-12-08). **No approval is recorded for it.** An earlier draft labelled it
+"owner-approved"; no traceable approval exists (DECISIONS.md §4). Items 1–2 are DEC-009, item 3 is
+DEC-007, item 4 is DEC-010 — all **Proposed**. Until they are accepted, the Accepted text of this ADR
+above stays in force where it conflicts (master standard §10.4). Item 1 describes the installer's
+existing behaviour, which is implemented; the decision to treat it as the sole trust anchor is what is
+proposed. Item 3 is refined by DEC-007: certification is tied to the signed Hub release that ships the
+driver.
+
+1. The trust anchor for driver code is the **signed release artifact** (Ed25519 preferred, OpenPGP
+   alternative) with SHA-256 verification. The production installer already refuses unsigned releases
+   (`infra/native-linux/lib/deploy-steps.sh`). This is implemented.
+2. Keys generated at Hub boot never constitute release or driver trust in production (DRV-REL-02,
+   RG-4 (c)). Removing the boot-key trust from production builds is planned code work.
+3. Each driver's certification is a per-driver certification record (Validation standard §7), not a
+   Store signature.
+4. Only the `official` channel exists. `community`, `certified` and `beta` are to be removed
+   (DRV-REL-03).

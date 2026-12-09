@@ -1,5 +1,14 @@
 # Phase 3.5 — Physical-driver validation gate
 
+> **Historical record (2026-12-08).** The provenance rules first established here (§3, §4) are now
+> governed by the [Driver State and Command Standard](../driver-engineering/Driver-State-and-Command-Standard.md),
+> and the remaining hardware runs (§6) by the
+> [Validation and Certification Standard](../driver-engineering/Driver-Validation-and-Certification-Standard.md).
+> This document remains the record of how finding G1 was found and fixed. Where it and those standards
+> differ, the standards win. The §7 legacy-driver list is incomplete: Modbus and DALI also emit
+> commanded values as state, and Matter, Zigbee and Tuya also hardcode `moving: false` (see the
+> State standard §4.3 and `docs/drivers.md` § Verified driver inventory).
+
 **Status: provenance architecture FIXED and regression-tested. Physical-driver validation is NOT done and
 NOT claimed.** No KNX bus, shade actuator or media device has been exercised — none is reachable from this
 environment. Everything below that says "passes" means a software test passed against the real driver code

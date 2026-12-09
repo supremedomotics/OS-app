@@ -1,10 +1,25 @@
 # SupremeOS Driver Lifecycle
 
-> Platform-wide, mandatory for every driver — KNX, Matter, Zigbee, Z-Wave, BLE, AVRs,
-> TVs, Projectors, DSPs, Matrix Switches, Cameras, Door Phones, HVAC, Lighting,
-> Security, and every future driver. Not an AV-specific concept: it was discovered as a
-> gap during the AVR production audit, but the fix lives at the platform seam
-> (`@supreme/integration-layer`) and applies to all ~22 drivers in the fleet.
+> **Guide, not a standard.** The lifecycle, readiness and availability **requirements** are master
+> standard §5 ([Driver Engineering Master Standard](../driver-engineering/SUPREMEOS-DRIVER-ENGINEERING-MASTER-STANDARD.md#5-lifecycle-readiness-and-availability)).
+>
+> This document explains the two lifecycle scopes and the `DriverLifecycleController` helper.
+> Availability is **not** owned by this helper. The availability dimensions (lifecycle, binding,
+> connectivity) and the derived `Device.status` are defined in master
+> [§5.5](../driver-engineering/SUPREMEOS-DRIVER-ENGINEERING-MASTER-STANDARD.md#55-availability-dimensions-and-ownership-drv-avail-04--05-dec-006-proposed),
+> and driver-instance operations (install, configure, enable, disable, uninstall, restore) in
+> [§5.6](../driver-engineering/SUPREMEOS-DRIVER-ENGINEERING-MASTER-STANDARD.md#56-driver-instance-lifecycle-drv-life-03-to--06).
+> Draft [ADR 0026](./adr/0026-device-availability-ownership.md) (Proposed) proposes that, where a driver
+> adopts this helper, its states feed connectivity reports and never become a second owner.
+>
+> **Status (verified 2026-12-08):** the per-device state machine below is a tested helper
+> (`lifecycle.ts`, `lifecycle.test.ts`) with **no production use**: no driver instantiates
+> `DriverLifecycleController`. It is not an enforced lifecycle. What is enforced today is listed in
+> master §5.1. The fleet has 23 driver classes (see [`../drivers.md`](../drivers.md)).
+>
+> Applies across the platform — KNX, Matter, Zigbee, AVRs, projectors, cameras, door phones, HVAC,
+> lighting, security and every future driver. It was discovered as a gap during the AVR production
+> audit, but the concept lives at the platform seam (`@supreme/integration-layer`).
 
 ## Two lifecycles, deliberately not conflated
 
@@ -65,10 +80,10 @@ varying degrees) — so each device's own position in this sequence is independe
 `DriverLifecycleController` is created per device (or per physical link, when the link
 itself is the natural unit — see the Driver Author Guide), not per driver instance.
 
-## The 20 states
+## The 18 states
 
 Defined in `services/integration-layer/src/protocols/lifecycle.ts` as
-`DriverLifecycleState`:
+`DriverLifecycleState`. Earlier revisions said "20 states"; the type has 18.
 
 | State | Meaning |
 |---|---|

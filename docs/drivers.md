@@ -1,16 +1,23 @@
 # Supreme OS — Native Protocol Driver Matrix
 
-> The 20 first-party native drivers in `@supreme/protocols`. Each fronts the
+> **Inventory, not a standard.** Driver requirements, release gates and validation levels are defined
+> in the [Driver Engineering Master Standard](./driver-engineering/SUPREMEOS-DRIVER-ENGINEERING-MASTER-STANDARD.md).
+> The matrix below describes capabilities and test approach. It does **not** state any validation level:
+> see [§ Verified driver inventory](#verified-driver-inventory-2026-12-08), where every driver is
+> formally L0 at the time of writing.
+>
+> The capability matrix below covers 20 protocol drivers; the verified inventory at the end lists all
+> 23 `INativeProtocolDriver` classes, including Casambi, PJLink and the second KNX class. Each fronts the
 > `INativeProtocolDriver` seam and is surfaced to the SIL through
 > `SupremeNativeAdapter` (§3, §7), so the same Supreme capability commands drive
 > every ecosystem without HA in the path. Drivers are **gated at the boot edge** —
 > none start unless its env var(s) are set — and configured via `infra/hub-compose`
 > (`.env.example` + compose).
 
-> **Keypads/input hardware**: none of the drivers below implement the Universal
-> Keypad Framework's optional `getKeypadCapabilities`/`onInputEvent`/
-> `sendKeypadFeedback` members yet (ADR 0016 — Phase 1 shipped the framework only,
-> no real keypad driver). See `Universal-Keypad-Framework.md` and
+> **Keypads/input hardware**: correction (2026-12-08) — `casambi/casambi-driver.ts` and
+> `knx/supreme-knx-driver.ts` now implement the Universal Keypad Framework's optional
+> `getKeypadCapabilities`/`onInputEvent` members. None of the drivers in the matrix below
+> do. No keypad path has physical validation evidence. See `Universal-Keypad-Framework.md` and
 > `Keypad-Driver-Author-Guide.md` for the seam a future KNX push-button/Casambi
 > keypad/Lutron Pico/Matter switch/MQTT button/RTI keypad/Zigbee remote/BLE fob/DALI
 > push-button driver plugs into.
@@ -78,3 +85,45 @@
 All three categories present the *same* `INativeProtocolDriver` contract upward, so
 the SIL and everything above it are protocol-agnostic — a seam-based driver can be
 swapped for a fuller native implementation with no change above the seam.
+
+## Verified driver inventory (2026-12-08)
+
+Verified against `native-linux` at `dd71f64` for the Driver Engineering standards (Phase 1). These are
+every class implementing `INativeProtocolDriver` in `services/protocols/src`. **Validation level** follows
+the [Validation and Certification Standard §3](./driver-engineering/Driver-Validation-and-Certification-Standard.md#3-validation-levels).
+Every driver is **L0**, because L1 requires the planned conformance suite. **No driver is certified or
+hardware-validated.** "Provenance" means the driver sets `provenance` on emitted state events (master
+DRV-STATE-01). "`unbind` test" means a test file exercises the driver's `unbind()`. Every "no" in the
+Provenance column is a recorded deviation (DEV-001, DEV-002, DEV-003 in
+[`driver-engineering/DEVIATION-REGISTER.md`](./driver-engineering/DEVIATION-REGISTER.md)).
+
+| Class | File | Protocol | Manifest key | Provenance | `unbind` test | Dedicated existing research (reference from the evidence record; do not copy) | Evidence record | Level |
+|---|---|---|---|---|---|---|---|---|
+| `KnxProtocolDriver` (live control) | `knx-driver.ts` | knx | `supreme-knx` | yes | yes | `architecture/knx-driver-handoff.md`; `design/phase-3.5-physical-validation-gate.md` | none | L0 |
+| `SupremeKnxDriver` (discovery only in production) | `knx/supreme-knx-driver.ts` | knx | `supreme-knx` | yes | yes | as above | none | L0 |
+| `CasambiProtocolDriver` | `casambi/casambi-driver.ts` | casambi | `supreme-casambi` | **no** | no | `architecture/Casambi-*.md` (14 files); `architecture/CASAMBI-LOCAL-CURTAIN-INVESTIGATION.md` | none | L0 |
+| `DaliProtocolDriver` | `dali-driver.ts` | dali | `supreme-dali` | **no — emits commanded values as state** (at `dd71f64`; DEV-002) | no | none dedicated | none | L0 |
+| `ModbusProtocolDriver` | `modbus-driver.ts` | modbus | `supreme-modbus` | **no — emits commanded values as state** (at `dd71f64`; DEV-001, DEV-028; uncommitted fix work exists outside this baseline and changes no status) | no | none dedicated | none | L0 |
+| `MqttProtocolDriver` | `mqtt-driver.ts` | mqtt | `supreme-mqtt` | **no** | yes | none dedicated | none | L0 |
+| `ZigbeeProtocolDriver` | `zigbee-driver.ts` | zigbee | `supreme-zigbee` | **no** | no | none dedicated | none | L0 |
+| `MatterProtocolDriver` | `matter-driver.ts` | matter | `supreme-matter` | **no** | no | none dedicated for the controller driver (`architecture/Matter-Bridge-Real-LAN-Validation.md` covers the bridge, not this driver) | none | L0 |
+| `LutronProtocolDriver` | `lutron-driver.ts` | lutron | `supreme-lutron` | **no** | no | none dedicated | none | L0 |
+| `CoolMasterProtocolDriver` | `coolmaster-driver.ts` | coolmaster | `supreme-coolmaster` | **no** | no | `coolmaster/` (vendor reference and implementation guide) | none | L0 |
+| `AvrProtocolDriver` | `avr-driver.ts` | avr | `supreme-avr` | **no** | yes | `architecture/RTI-Driver-Knowledge-Base.md`, `RTI-Capability-Audit.md`, `Denon-CheatSheet-Audit.md`, `AVR-Universal-Capability-Matrix.md`, `AVR-Diagnostic-Mode.md`, `avr-framework-production-audit.md` | none | L0 |
+| `HeosProtocolDriver` | `heos-driver.ts` | heos | `supreme-heos` | **no** | yes | AV family: `architecture/Universal-AV-SDK.md`, `AVR-Universal-Capability-Matrix.md` | none | L0 |
+| `YamahaProtocolDriver` | `yamaha-driver.ts` | yamaha | `supreme-yamaha` | **no** | yes | AV family, as above | none | L0 |
+| `DevialetProtocolDriver` | `devialet-driver.ts` | devialet | `supreme-devialet` (manifest 1.0.0 ≠ reported `11.0.0-fusion-d11`) | **no** | yes | none dedicated | none | L0 |
+| `AppleTvProtocolDriver` | `apple-tv-driver.ts` | appletv | `supreme-appletv` | **no** | yes | none dedicated | none | L0 |
+| `PjlinkProtocolDriver` | `pjlink-driver.ts` | pjlink | `supreme-pjlink` | **no** | no | `architecture/pjlink-driver.md` | none | L0 |
+| `SonosProtocolDriver` | `sonos-driver.ts` | sonos | **none** (boot-gated) | **no** | no | none dedicated (Sonos item G3 in the Phase 3.5 gate record) | none | L0 |
+| `WiimProtocolDriver` | `wiim-driver.ts` | wiim | **none** (boot-gated) | **no** | no | none dedicated | none | L0 |
+| `ShellyProtocolDriver` | `shelly-driver.ts` | shelly | **none** (boot-gated) | **no** | no | none dedicated | none | L0 |
+| `TuyaProtocolDriver` | `tuya-driver.ts` | tuya | **none** (boot-gated) | **no** | no | none dedicated | none | L0 |
+| `AirPlayProtocolDriver` | `airplay-driver.ts` | airplay | **none** (boot-gated) | **no** | no | none dedicated | none | L0 |
+| `SipProtocolDriver` | `sip-driver.ts` | sip | **none** (boot-gated) | **no** | no | none dedicated | none | L0 |
+| `AjaxProtocolDriver` | `ajax-driver.ts` | ajax | **none** (boot-gated) | **no** | no | none dedicated | none | L0 |
+
+Manifests with no `INativeProtocolDriver` class: `supreme-keypad` (software feature) and
+`supreme-rtsp-camera` (camera service). Test files per driver exist for all 23 classes. Whether each
+non-KNX driver echoes commanded values as state has been confirmed **only for Modbus and DALI**; every
+other undeclared driver needs the per-driver audit (State-and-Command standard §5).

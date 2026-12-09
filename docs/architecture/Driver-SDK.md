@@ -1,5 +1,10 @@
 # SupremeOS Driver SDK
 
+> **Guide, not a standard.** Driver requirements, their status and their enforcement class are defined
+> in the [Driver Engineering Master Standard](../driver-engineering/SUPREMEOS-DRIVER-ENGINEERING-MASTER-STANDARD.md).
+> The section [Contract details for `unbind()`](#contract-details-for-unbind) below is normative **by
+> reference** from register entry DRV-RES-01. The rest of this document explains and gives examples.
+>
 > The seam every native protocol driver implements: `INativeProtocolDriver`
 > (`services/integration-layer/src/protocols/driver.ts`). This document covers the
 > lifecycle-relevant surface — required methods, the optional `unbind()` contract, and
@@ -7,6 +12,9 @@
 > shape see `docs/architecture/avr-sdk-developer-guide.md` and `docs/drivers.md`.
 
 ## The interface
+
+Abridged. The authoritative declaration, including every optional AV, keypad, diagnostics and scene
+member, is `services/integration-layer/src/protocols/driver.ts`.
 
 ```ts
 export interface INativeProtocolDriver {
@@ -27,7 +35,7 @@ export interface INativeProtocolDriver {
 
   // Optional — a driver implements what it can genuinely support; capabilities
   // never fabricated (§ CLAUDE.md "Never fabricate data or capabilities").
-  getArtwork?(deviceId: DeviceId): Promise<ArtworkResult | null>;
+  getArtwork?(deviceId: DeviceId): Promise<MediaArtwork | null>;
   getQueue?(deviceId: DeviceId): Promise<MediaQueueItem[] | null>;
   getCapabilityConfig?(deviceId: DeviceId, capability: CapabilityKind): Record<string, unknown> | null;
   getDiagnostics?(deviceId: DeviceId): DriverDiagnosticsSnapshot | null;
@@ -49,8 +57,14 @@ breaks a driver mid-migration. As of this effort it is implemented on **every** 
 in the fleet (see [Resource-Cleanup.md](./Resource-Cleanup.md)'s audit table), so in
 practice it is mandatory; the optional-`?` stays because a *future* driver author who
 skips it should get a working (if leaky) driver, not a compile error — the platform
-degrades gracefully via `unbind?.()` at every call site, and the fleet-wide test suite
-is what actually enforces compliance going forward, not the type system.
+degrades gracefully via `unbind?.()` at every call site.
+
+> **Correction (2026-12-08):** an earlier version of this paragraph said "the fleet-wide test suite is
+> what actually enforces compliance". **No fleet-wide driver test suite exists.** `unbind()` tests exist
+> for 8 of the 23 driver classes (AVR, HEOS, Yamaha, Devialet, MQTT, both KNX, Apple TV), plus the
+> end-to-end `services/gateway/src/driver-lifecycle-unbind.e2e.test.ts`. The conformance suite that
+> would enforce this fleet-wide is planned (master standard DRV-VAL-02; gate RG-2). Proposed direction (DEC-015; no approval recorded):
+> `unbind` becomes **required** at the type level once every driver passes that suite (DRV-RES-01).
 
 ## Contract details for `unbind()`
 
@@ -154,6 +168,12 @@ simple enough that direct map/array cleanup is clearer (which is most of the cur
 fleet — see the Driver-Author-Guide for when to reach for it vs. when not to).
 
 ## `IBackendAdapter.unbindDevice?()`
+
+> **Correction (2026-12-08):** this section is stale. `routing-adapter.ts` and
+> `RoutingBackendAdapter` no longer exist. The router is now `ProviderRouter`
+> (`services/integration-layer/src/provider-router.ts`). Its `unbindDevice` calls
+> `DriverBindingEngine.unbind()` and then removes the provider record. It does not run on
+> two sides. The text and code below are kept as history.
 
 The backend-agnostic seam above `SupremeNativeAdapter`
 (`services/integration-layer/src/adapter.ts`), implemented by both

@@ -4,6 +4,12 @@
 > day one. Read [Driver-Lifecycle.md](./Driver-Lifecycle.md) and
 > [Driver-SDK.md](./Driver-SDK.md) first — this is the checklist you apply while
 > writing the code.
+>
+> **Guide, not a standard.** Every requirement this guide mentions is defined, with its
+> real status and enforcement class, in the
+> [Driver Engineering Master Standard](../driver-engineering/SUPREMEOS-DRIVER-ENGINEERING-MASTER-STANDARD.md)
+> and its supporting standards. Register IDs (for example DRV-RES-01) are given where each
+> step applies. If this guide and a standard disagree, the standard wins.
 
 ## Before you write anything
 
@@ -31,6 +37,10 @@ connection, or does it share something with an existing binding?"**
 | Opens one physical link per **host**, and multiple devices (zones, players) share that host | **4 — Shared host link** | `avr-driver.ts`, `heos-driver.ts` |
 | Opens one client per device **address**, but a device's own capabilities can share that address's client | **Tuya variant** | `tuya-driver.ts` |
 
+The reference drivers illustrate **resource shape only**. Some of them do not yet meet the state
+standard: for example `modbus-driver.ts` emits commanded values without provenance (master
+DRV-STATE-02; at the baseline `dd71f64`; DEV-001). Do not copy their state-emission code; follow Step 8.
+
 If you're not sure, default to pattern 1 and only add sharing logic once you actually
 have a second binding that needs the same underlying resource — don't build
 speculative sharing infrastructure for a resource that's always 1:1 (per `CLAUDE.md`:
@@ -46,7 +56,7 @@ async bind(binding: ProtocolBinding): Promise<void> {
   // ...push a binding entry, add to `devices`, open/reuse a shared resource...
 }
 
-async manages(deviceId: DeviceId): boolean {
+manages(deviceId: DeviceId): boolean { // synchronous, per INativeProtocolDriver
   return this.devices.has(deviceId);
 }
 
@@ -170,18 +180,49 @@ fake object satisfying the injectable client interface for library-seam drivers)
 codebase's convention is real transports over mocks; see `avr-driver.test.ts`'s
 `startFakeAvr()` or `mqtt-driver.test.ts`'s embedded-broker setup for the pattern.
 
+## Step 8 — state provenance and feedback
+
+See the [Driver State and Command Standard](../driver-engineering/Driver-State-and-Command-Standard.md).
+
+- Put `provenance` on every state event you emit (DRV-STATE-01). Never write a commanded value into
+  the cache `getState()` answers from, and never emit it as `observed` (DRV-STATE-02). The KNX drivers
+  (`knx-driver.ts`, `knx/supreme-knx-driver.ts`) are the reference implementation.
+- Observe only a declared feedback source (DRV-STATE-05). Declare `feedback: "none"` for a control
+  without one (DRV-STATE-06).
+- Emit `null` (unknown) for any field your protocol does not report, for example `moving`
+  (DRV-STATE-04).
+- Classify each command's idempotency class. Never retry or queue a toggle, relative or momentary
+  command (DRV-CMD-03).
+
+## Step 9 — evidence record, diagnostics, security
+
+- Create `docs/driver-engineering/evidence/<driver-key>.md` from the
+  [template](../driver-engineering/evidence/_TEMPLATE.md), tagging every protocol claim with its
+  evidence class (DRV-EVID-01/02). Reference existing research instead of copying it.
+- Redact credentials before anything reaches a trace or log (DRV-DIAG-03;
+  [Security Standard §5](../driver-engineering/Driver-Security-Standard.md#5-logging-diagnostics-and-redaction-drv-diag-03-drv-diag-05)).
+- Mark credential configuration fields `secret: true` in the manifest (DRV-SEC-01).
+- Add a manifest (DRV-ARCH-03) whose version matches the version your driver reports (DRV-ARCH-04).
+- Add the driver's row to [`../drivers.md`](../drivers.md).
+
 ## Checklist before you consider a new driver done
 
-- [ ] `bind()` and `unbind()` are symmetric — everything acquired has a release path.
+The checklist does not change the release gates (master standard §9); it helps a new driver meet them.
+
+- [ ] `bind()` and `unbind()` are symmetric — everything acquired has a release path (DRV-RES-01).
 - [ ] `unbind()` uses `removeDeviceBindings`/`removeDeviceStates` unless your resource
       shape genuinely doesn't fit them.
 - [ ] Every `subscribe`/`observe`/`onEvent`-style call you make can be individually
-      unsubscribed — fix the transport interface first if it can't.
+      unsubscribed — fix the transport interface first if it can't (DRV-RES-04).
 - [ ] A shared resource (link/topic/GA/client) is only released once no other binding
-      still needs it.
+      still needs it (DRV-RES-02).
 - [ ] `disconnect()` releases the same categories of resource as `unbind()`, for every
-      remaining binding.
-- [ ] `unbind()` is idempotent and safe for a device this driver never managed.
+      remaining binding (DRV-RES-03).
+- [ ] `unbind()` is idempotent and safe for a device this driver never managed (DRV-RES-01).
 - [ ] Tests cover: basic unbind, idempotency, shared-resource isolation (if
-      applicable), and rebind on the same driver instance.
+      applicable), and rebind on the same driver instance (DRV-RES-05).
+- [ ] Every emitted state event declares provenance; no commanded value is emitted as
+      `observed`; unknown fields are `null` (DRV-STATE-01/02/04).
+- [ ] An evidence record exists and the driver is in `docs/drivers.md` (DRV-EVID-01).
+- [ ] No credential can reach a log, trace or diagnostic export (DRV-DIAG-03).
 - [ ] `pnpm --filter @supreme/protocols typecheck` and the driver's own test file pass.

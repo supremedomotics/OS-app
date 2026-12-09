@@ -123,6 +123,13 @@ and Plugin Interfaces.
 
 ## 6. Plugin Governance
 
+> **Implementation status (verified 2026-12-08):** **not implemented.** No plugin runtime,
+> `RuntimeObject` or scoped plugin handle exists in `services/` or `packages/`. The isolation described
+> below is a design intent, not an enforced control, and must not be cited as one. Drivers are not
+> plugins: driver security is governed by the
+> [Driver Security Standard](../../driver-engineering/Driver-Security-Standard.md), which prohibits
+> loading any external or third-party driver.
+
 Plugins (ADR 0020 §9) are architecturally isolated by construction, not by convention alone:
 
 - Consume `RuntimeObject`/`RuntimeEvent` exclusively — enforced by the plugin runtime's own

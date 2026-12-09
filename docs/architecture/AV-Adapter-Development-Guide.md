@@ -38,8 +38,10 @@ interface INativeProtocolDriver {
 
 See [Driver-SDK.md](./Driver-SDK.md) and [Driver-Lifecycle.md](./Driver-Lifecycle.md)
 for the full fleet-wide contract (they predate and apply beyond AV specifically —
-`unbind()`'s idempotency/shared-resource-release rules, the 20-state lifecycle,
-etc.). This guide only covers what's specific to building an AV adapter on top of
+`unbind()`'s idempotency/shared-resource-release rules, the 18-state lifecycle helper,
+etc.). Requirements themselves are defined in the
+[Driver Engineering Master Standard](../driver-engineering/SUPREMEOS-DRIVER-ENGINEERING-MASTER-STANDARD.md).
+This guide only covers what's specific to building an AV adapter on top of
 the transport primitives.
 
 ## Step 1 — does your protocol need `TcpLineTransport`?

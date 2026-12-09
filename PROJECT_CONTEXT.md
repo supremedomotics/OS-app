@@ -77,8 +77,9 @@ cloud/           identity, authn, authz, hub-registry, tunnel-broker, fleet, dea
 drivers/sdk      driver authoring SDK — manifest schema, bundle signing/verification
 tools/           codegen (Aureon Flutter tokens), loadtest (chaos/soak harness), ota (release signer)
 infra/           cloud-compose, cloud-iac, hub-compose (Docker Compose stack), observability
-docs/            architecture/ (blueprints + ADRs), drivers.md,
-                 provisioning-and-identity.md, production-readiness.md, coolmaster/, reference/
+docs/            architecture/ (blueprints + ADRs), driver-engineering/ (driver standards +
+                 release gates), drivers.md, provisioning-and-identity.md,
+                 production-readiness.md, coolmaster/, reference/
 ```
 
 ## 5. Core architectural principles
@@ -114,7 +115,13 @@ docs/            architecture/ (blueprints + ADRs), drivers.md,
 
 ## 6. Current capabilities (what's actually implemented)
 
-**Real, tested native protocol drivers** (`services/protocols`, `docs/drivers.md` — 20 total):
+**Native protocol drivers with unit/fake tests** (`services/protocols`; 23 `INativeProtocolDriver`
+classes, verified inventory in `docs/drivers.md`). None is hardware-validated or certified: every
+driver is formally validation level L0 under
+`docs/driver-engineering/SUPREMEOS-DRIVER-ENGINEERING-MASTER-STANDARD.md`, and all five
+production-blocking release gates (RG-1..RG-5) currently fail. That standard, its gates and its
+decisions (`docs/driver-engineering/DECISIONS.md`) are **Proposed, not adopted**; the failures are
+measured against it at baseline `dd71f64`:
 KNX (real DPT codec), MQTT (incl. Zigbee2MQTT discovery), Modbus TCP, Matter (`@matter/main`
 seam, opt-in), Zigbee (`zigbee-herdsman` seam), DALI/IEC 62386, AVR (Denon/Marantz Telnet),
 HEOS, Yamaha MusicCast, CoolMasterNet HVAC, SIP door stations, WiiM/LinkPlay, Devialet, Sonos,
@@ -129,8 +136,9 @@ yet).
 
 **Explicitly planned, not implemented:** Onkyo/Pioneer, Sony, Arcam, Anthem, NAD, JBL Synthesis,
 StormAudio, Trinnov AVR brands; HRoT/TPM-backed hub identity; local (non-cloud) Alexa/Google
-fulfillment; Bluetooth pairing management for HEOS/Yamaha; any real keypad driver (see next
-paragraph — the framework is real, no protocol implementation is).
+fulfillment; Bluetooth pairing management for HEOS/Yamaha; physically validated keypad input
+(Casambi and SupremeKnx implement the optional keypad members, unvalidated on hardware — see
+`docs/drivers.md`).
 
 **Universal Keypad Framework (ADR 0016, Phase 1 — architecture only):** a protocol-independent
 input/feedback pipeline (`@supreme/keypad-framework`) so any future keypad (KNX push-button,
@@ -140,8 +148,9 @@ a Universal Input Engine (press-timing derivation: short/long/double/triple-pres
 hold-start/holding/hold-end), a Universal Feedback Engine (capability-gated LED/display/haptic
 routing), a Subscription Manager, and a Mapping Engine (reuses the existing Automation DSL's
 `AutomationCondition`/`AutomationAction` verbatim, plus `{{variable}}` expansion at authoring
-time), all wired into the gateway with a full REST CRUD surface — but **no real keypad driver
-ships yet** and **no visual editor exists**; see `docs/architecture/Universal-Keypad-Framework.md`
+time), all wired into the gateway with a full REST CRUD surface — Casambi and SupremeKnx
+implement the optional keypad driver members, but **no keypad path is physically validated** and
+**no visual editor exists**; see `docs/architecture/Universal-Keypad-Framework.md`
 and `Keypad-Driver-Author-Guide.md`.
 
 **Universal Intent & Capability Engine (ADR 0017, Phase 2 — architecture only):** a protocol- AND
